@@ -1,0 +1,61 @@
+{
+  "screens": {
+    "browser": [
+      ["back", "이전 페이지", "Button"],
+      ["forward", "다음 페이지", "Button"],
+      ["address", "주소창 및 검색창", "Edit"],
+      ["search", "사이트 내 검색", "Edit"],
+      ["reload", "새로고침", "Button"],
+      ["tab", "새 탭", "Button"]
+    ],
+    "document": [
+      ["save", "저장", "Button"],
+      ["saveas", "다른 이름으로 저장", "MenuItem"],
+      ["pdf", "Download PDF", "Button"],
+      ["print", "인쇄", "Button"],
+      ["delete", "삭제", "Button"],
+      ["close", "Close", "Button"]
+    ],
+    "mail": [
+      ["inbox", "Inbox", "ListItem"],
+      ["draft", "임시 저장", "Button"],
+      ["send", "보내기", "Button"],
+      ["attach", "Attach file", "Button"],
+      ["subject", "제목", "Edit"],
+      ["body", "본문", "Edit"]
+    ],
+    "dialog": [
+      ["first", "확인", "Button"],
+      ["second", "확인", "Button"],
+      ["cancel", "취소", "Button"],
+      ["lang", "언어 설정", "MenuItem"],
+      ["sound", "소리 설정", "MenuItem"]
+    ]
+  },
+  "cases": [
+    ["browser", "주소창 좀 짚어줘", "address"],
+    ["document", "저장", "save"],
+    ["mail", "메일 보내지 마", null],
+    ["dialog", "확인 눌러 줘", null],
+    ["browser", "한 페이지 뒤로 가려면 어디야?", "back"],
+    ["document", "PDF 내려받는 데가 어디야?", "pdf"],
+    ["mail", "첨부파일 넣고 싶은데", "attach"],
+    ["dialog", "Show me the cancel button", "cancel"],
+    ["browser", "사이트 안에서만 검색할래", "search"],
+    ["document", "삭제는 하지 마세요", null],
+    ["mail", "그거 눌러", null],
+    ["dialog", "설정", null],
+    ["browser", "refresh the page", "reload"],
+    ["document", "복사본을 새 이름으로 저장하려면?", "saveas"],
+    ["mail", "메일 제목 쓰는 칸", "subject"],
+    ["dialog", "언어 바꾸는 곳 보여 줘", "lang"],
+    ["browser", "북마크 관리자를 찾아 줘", null],
+    ["document", "인쇄 말고 저장 버튼", "save"],
+    ["mail", "받은 편지함으로 가려면?", "inbox"],
+    ["dialog", "취소하지 마", null],
+    ["browser", "새 탭 열어 봐", "tab"],
+    ["document", "Don't click Close", null],
+    ["mail", "임시 저장 버튼만 가리켜 줄래?", "draft"],
+    ["dialog", "어디든 아무거나", null]
+  ]
+}

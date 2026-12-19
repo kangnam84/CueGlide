@@ -7,12 +7,14 @@ from ctypes import wintypes as w
 from hashlib import sha256
 
 from .core import Target
+from .dokkaebi import is_address_label
 
 user = c.WinDLL("user32", use_last_error=True)
 user.GetForegroundWindow.restype = w.HWND
 user.GetAncestor.restype = w.HWND
 user.WindowFromPoint.restype = w.HWND
 user.GetAsyncKeyState.restype = c.c_short
+user.MonitorFromPoint.restype = w.HANDLE
 _ROLES = {
     "Button",
     "CheckBox",
@@ -70,14 +72,43 @@ def list_windows() -> list[tuple[int, str]]:
 def _window(hwnd):
     bounds = w.RECT()
     if not _usable(hwnd) or not user.GetWindowRect(hwnd, c.byref(bounds)):
-        raise RuntimeError("Window unavailable. Select it again.")
-    return (hwnd, _pid(hwnd), _title(hwnd)), bounds
+        raise RuntimeError("창이 사라졌습니다. 대상 창을 다시 선택하세요.")
+    geometry = (bounds.left, bounds.top, bounds.right, bounds.bottom)
+    return (
+        hwnd,
+        _pid(hwnd),
+        _title(hwnd),
+        geometry,
+        user.GetDpiForWindow(hwnd),
+    ), bounds
+
+
+def _center(rect):
+    left, top, right, bottom = rect
+    return w.POINT((left + right) // 2, (top + bottom) // 2)
+
+
+def _browser_toolbar(node, hwnd):
+    """Exclude page-authored toolbars even when they mimic browser labels."""
+    toolbar = False
+    for _ in range(20):
+        node = node.GetParentControl()
+        if not node or node.ControlTypeName == "DocumentControl":
+            return False
+        if node.NativeWindowHandle == hwnd:
+            return toolbar and node.ClassName == "Chrome_WidgetWin_1"
+        toolbar |= node.ControlTypeName == "ToolBarControl"
+    return False
 
 
 def _target(node, window):
     identity, bounds = window
     role = node.ControlTypeName.removesuffix("Control")
-    if role not in _ROLES or node.IsPassword or node.IsOffscreen or not node.IsEnabled:
+    if role not in _ROLES and role != "Edit":
+        return None
+    if node.IsPassword or node.IsOffscreen or not node.IsEnabled:
+        return None
+    if role == "Edit" and not _browser_toolbar(node, identity[0]):
         return None
     rect = node.BoundingRectangle
     if not (
@@ -86,11 +117,23 @@ def _target(node, window):
     ):
         return None
     label = node.Name.strip()
+    if role == "Edit" and not is_address_label(label):
+        return None
     runtime_id = node.GetRuntimeId()
     if not label or len(label) > 180 or not runtime_id:
         return None
-    key = sha256(repr((identity, tuple(runtime_id))).encode("utf-8")).hexdigest()
-    return Target(key, label, role, (rect.left, rect.top, rect.right, rect.bottom))
+    coords = (rect.left, rect.top, rect.right, rect.bottom)
+    # The virtual desktop may include gaps and monitors to the left of (0, 0).
+    monitor = user.MonitorFromPoint(_center(coords), 0)
+    if not monitor:
+        return None
+    key = sha256(
+        repr((identity, tuple(runtime_id), monitor)).encode("utf-8")
+    ).hexdigest()
+    toggle = None
+    if role == "CheckBox" and (pattern := node.GetTogglePattern()):
+        toggle = pattern.ToggleState
+    return Target(key, label, role, coords, toggle)
 
 
 def snapshot(hwnd: int) -> list[Target]:
@@ -102,7 +145,7 @@ def snapshot(hwnd: int) -> list[Target]:
     with auto.UIAutomationInitializerInThread():
         root = auto.ControlFromHandle(hwnd)
         if not root or root.NativeWindowHandle != hwnd:
-            raise RuntimeError("Could not inspect the selected window.")
+            raise RuntimeError("창의 항목을 읽지 못했습니다. 창을 다시 선택하세요.")
         stack = [root.GetFirstChildControl()]
         deadline = time.monotonic() + 5
         for _ in range(1200):
@@ -112,11 +155,12 @@ def snapshot(hwnd: int) -> list[Target]:
             if not node:
                 continue
             stack.append(node.GetNextSiblingControl())
-            if node.ControlTypeName == "EditControl" or node.IsPassword:
+            if node.IsPassword:
                 continue
             if target := _target(node, window):
                 targets.append(target)
-            stack.append(node.GetFirstChildControl())
+            if node.ControlTypeName != "EditControl":
+                stack.append(node.GetFirstChildControl())
     return targets
 
 
@@ -124,17 +168,19 @@ def _validate(auto, hwnd, target, point):
     # Reject ambiguous hits, including an unrelated child over the target.
     hit = auto.ControlFromPoint(point.x, point.y)
     if not hit or _target(hit, _window(hwnd)) != target:
-        raise RuntimeError("Control changed or covered. Preview again.")
+        raise RuntimeError("항목의 위치나 상태가 달라졌습니다. 다시 미리 보세요.")
     child = user.WindowFromPoint(point)
     if (
         not child
         or user.GetAncestor(child, _ROOT) != hwnd
         or user.GetForegroundWindow() != hwnd
     ):
-        raise RuntimeError("Window covered or focus lost. Preview again.")
+        raise RuntimeError("창이 가려졌거나 포커스가 바뀌었습니다. 다시 미리 보세요.")
     # A held modifier, mouse button or Esc changes the meaning of a click.
-    if any(user.GetAsyncKeyState(vk) < 0 for vk in (1, 2, 4, 16, 17, 18, 27, 91, 92)):
-        raise RuntimeError("Release mouse buttons and modifier keys. Preview again.")
+    if any(
+        user.GetAsyncKeyState(vk) < 0 for vk in (1, 2, 4, 5, 6, 16, 17, 18, 27, 91, 92)
+    ):
+        raise RuntimeError("누른 키와 마우스 버튼을 놓고 다시 미리 보세요.")
 
 
 class _Mouse(c.Structure):
@@ -152,21 +198,55 @@ class _Input(c.Structure):
     _fields_ = [("kind", w.DWORD), ("mouse", _Mouse)]
 
 
-def click(hwnd: int, target: Target) -> None:
+def _check_time(deadline):
+    if deadline is not None and time.monotonic() >= deadline:
+        raise RuntimeError("승인 시간이 지났습니다. 다시 미리 보세요.")
+
+
+def _observe(auto, window, target, point) -> str:
+    """Report a visible change, never infer that an application task succeeded."""
+    hwnd, pid, title, *_ = window[0]
+    try:
+        for _ in range(4):
+            time.sleep(0.1)
+            if user.GetForegroundWindow() != hwnd or _pid(hwnd) != pid:
+                break
+            if _title(hwnd) != title:
+                return "한 번 클릭한 뒤 창 제목이 바뀌었습니다. 화면에서 결과를 확인하세요."
+            if target.toggle is not None:
+                hit = auto.ControlFromPoint(point.x, point.y)
+                now = hit and _target(hit, _window(hwnd))
+                if not now or now.key != target.key or now.label != target.label:
+                    break
+                if now.toggle in (0, 1) and now.toggle != target.toggle:
+                    state = "선택됨" if now.toggle else "선택 해제됨"
+                    return f"한 번 클릭한 뒤 체크 상태가 바뀌었습니다({state}). 화면을 확인하세요."
+    except Exception:  # noqa: BLE001 - provider failures follow an irreversible dispatch
+        return "클릭을 한 번 보냈지만 항목을 다시 읽지 못했습니다. 화면을 직접 확인하세요."
+    return "클릭을 한 번 보냈지만 결과를 확인할 수 없습니다. 화면을 직접 확인하세요."
+
+
+def click(hwnd: int, target: Target, *, deadline: float | None = None) -> str:
     """Dispatch one left click after fresh hit tests before and after pointer motion."""
     import uiautomation as auto
 
-    _window(hwnd)
-    if user.GetForegroundWindow() != hwnd:
+    _check_time(deadline)
+    window = _window(hwnd)
+    foreground = user.GetForegroundWindow()
+    if foreground != hwnd:
+        if not foreground or _pid(foreground) != os.getpid():
+            raise RuntimeError(
+                "다른 창이 활성화됐습니다. 대상 창과 안내 패널을 다시 확인하세요."
+            )
         user.SetForegroundWindow(hwnd)
         time.sleep(0.1)
-    left, top, right, bottom = target.rect
-    point = w.POINT((left + right) // 2, (top + bottom) // 2)
+    point = _center(target.rect)
     events = (_Input * 2)(_Input(mouse=_Mouse(flags=2)), _Input(mouse=_Mouse(flags=4)))
     with auto.UIAutomationInitializerInThread():
         _validate(auto, hwnd, target, point)
+        _check_time(deadline)
         if not user.SetCursorPos(point.x, point.y):
-            raise RuntimeError("Mouse unavailable.")
+            raise RuntimeError("포인터를 이동할 수 없습니다. 화면 잠금을 확인하세요.")
         time.sleep(0.08)  # hover can reveal a menu, overlay or a different control
         _validate(auto, hwnd, target, point)
         actual = w.POINT()
@@ -174,6 +254,10 @@ def click(hwnd: int, target: Target) -> None:
             point.x,
             point.y,
         ):
-            raise RuntimeError("Pointer moved. Click cancelled.")
+            raise RuntimeError("포인터가 움직여 클릭을 취소했습니다. 다시 미리 보세요.")
+        _check_time(deadline)
         if user.SendInput(2, events, c.sizeof(_Input)) != 2:
-            raise RuntimeError("Windows did not accept the complete click.")
+            raise RuntimeError(
+                "입력이 일부만 전달됐을 수 있습니다. 화면과 마우스 상태를 확인하세요."
+            )
+        return _observe(auto, window, target, point)

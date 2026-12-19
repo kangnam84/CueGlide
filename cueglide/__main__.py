@@ -4,11 +4,14 @@ import queue
 import subprocess
 import sys
 import threading
+import time
 import tkinter as tk
 from tkinter import ttk
 
 from . import planner, windows
-from .core import Pending, matches
+from .core import Pending
+from .dokkaebi import blocked
+from .guidance import ERROR, Guidance, guide
 
 INK = "#101522"
 PANEL = "#1e2739"
@@ -57,14 +60,15 @@ class Ring:
 
 
 class App:
-    def __init__(self, root):
+    def __init__(self, root, ask=guide):
+        self.ask = ask
         self.root = root
         self.ring = Ring(root)
         self.pending = Pending()
         self.rows = []
         self.epoch = 0
         self.timer = None
-        root.title("CueGlide")
+        root.title("도깨비 · " + ("OpenUltron" if ask is not guide else "CueGlide"))
         root.configure(bg=INK, padx=24, pady=20)
         root.geometry("485x570")
         root.minsize(460, 540)
@@ -102,9 +106,9 @@ class App:
             return widget
 
         header = row()
-        label(header, "CueGlide     ", MINT, 19)
+        label(header, "도깨비     ", MINT, 19)
         button(header, "Practice · 연습", self.practice)
-        button(header, "Refresh", self.refresh)
+        button(header, "새로고침", self.refresh)
         label(row(), "01    WINDOW    /    대상 창을 선택하세요")
         self.combo = ttk.Combobox(root, state="readonly", font=(FONT, 11))
         self.combo.pack(fill="x", ipady=4)
@@ -143,6 +147,8 @@ class App:
         bar = row()
         button(bar, "Act · 실행 준비", lambda: self.preview(True))
         self.confirm = button(bar, "Click once · 1회 클릭", self.act, VIOLET, INK)
+        self.confirm.configure(takefocus=False)
+        self.confirm.bind("<Key>", lambda _: "break")
         button(bar, "Esc · 취소", self.cancel)
         tk.Label(
             root,
@@ -165,7 +171,7 @@ class App:
         if self.timer:
             self.root.after_cancel(self.timer)
             self.timer = None
-        self.status.set("Ready · 대기 중")
+        self.status.set("대기 중입니다. 창과 찾을 항목을 선택하세요.")
 
     def reset(self):
         self.cancel()
@@ -195,24 +201,31 @@ class App:
         self.reset()
         index = self.combo.current()
         if index < 0:
-            self.status.set("Choose a window · 먼저 창을 선택하세요")
+            self.status.set("먼저 창을 선택하거나 연습을 눌러 보세요.")
             return
         query = self.query.get().strip()
         hwnd = self.windows[index][0]
-        if ai:
-            if (
-                not query
-                or not os.getenv("CUEGLIDE_MODEL")
-                or not os.getenv("CUEGLIDE_BASE_URL")
-            ):
+        if ai and not query:
+            self.status.set("질문을 입력하거나 찾기를 눌러 전체 목록을 보세요.")
+            return
+        if ai and not blocked(query):
+            if not os.getenv("CUEGLIDE_MODEL") or not os.getenv("CUEGLIDE_BASE_URL"):
                 self.status.set(
-                    "Set CUEGLIDE_BASE_URL and CUEGLIDE_MODEL, then enter a question."
+                    "모델 설정과 질문이 필요합니다. 모델 없이 찾기를 사용해 보세요."
                 )
                 return
             from tkinter.messagebox import askokcancel
             from urllib.parse import urlsplit
 
-            host = urlsplit(os.environ["CUEGLIDE_BASE_URL"]).hostname
+            try:
+                host = urlsplit(os.environ["CUEGLIDE_BASE_URL"]).hostname
+            except ValueError:
+                host = None
+            if not host:
+                self.status.set(
+                    "모델 서버 주소가 잘못됐습니다. 모델 없이 찾기를 사용하세요."
+                )
+                return
             if not askokcancel(
                 "Ask AI",
                 f"Send question and up to 100 control labels to {host}?\n질문과 컨트롤 이름을 이 서버에 보낼까요?",
@@ -220,40 +233,42 @@ class App:
                 return
         self.status.set("Reading controls… · 화면 요소 확인 중")
         epoch = self.epoch
+        deadline = time.monotonic() + (30 if ai else 10)
         results = queue.Queue()
 
         def work():
             try:
-                items = windows.snapshot(hwnd)
-                if ai:
-                    items = [planner.choose(query, items)]
-                elif query:
-                    items = matches(query, items)
-                results.put(items)
-            except Exception as exc:
-                results.put(type(exc).__name__)
+                results.put(
+                    self.ask(
+                        query,
+                        lambda: windows.snapshot(hwnd),
+                        planner.choose if ai else None,
+                    )
+                )
+            except Exception:  # noqa: BLE001 - do not expose private provider errors
+                results.put(Guidance(ERROR, []))
 
         def receive():
             if epoch != self.epoch:
                 return
+            if time.monotonic() >= deadline:
+                self.reset()
+                self.status.set(
+                    "응답 시간이 지나 안내를 중단했습니다. 대상 창을 확인하세요."
+                )
+                return
             if results.empty():
                 self.root.after(70, receive)
                 return
-            items = results.get()
-            if isinstance(items, str):
-                self.status.set(f"No target · 대상을 찾지 못했습니다 ({items})")
-                return
-            self.rows = items
-            for t in items:
+            answer = results.get()
+            self.rows = answer.rows
+            for t in self.rows:
                 self.list.insert("end", f" {t.role}   {t.label}")
-            self.status.set(
-                f"{len(items)} matches · 항목을 선택하세요"
-                if items
-                else "No match · 검색어를 지우고 다시 찾으세요"
-            )
-            if len(items) == 1:
+            self.status.set(answer.text)
+            if len(self.rows) == 1 and query:
                 self.list.selection_set(0)
                 self.preview(False)
+                self.status.set(answer.text)
 
         threading.Thread(target=work, daemon=True).start()
         receive()
@@ -268,32 +283,44 @@ class App:
         if arm:
             self.pending.arm(self.windows[self.combo.current()][0], target)
             self.confirm.configure(state="normal")
-            self.status.set(f"Click within 15s? · 15초 안에 확인하세요\n{target.label}")
+            self.status.set(
+                f"보라색 위치를 확인하고 15초 안에 1회 클릭 또는 취소하세요.\n{target.label}"
+            )
         else:
-            self.status.set(f"Guide · 위치만 표시합니다\n{target.label}")
-        self.timer = self.root.after(15000, self.cancel)
+            self.status.set(
+                f"위치만 표시합니다. 필요하면 실행 준비를 누르세요.\n{target.label}"
+            )
+        self.timer = self.root.after(15000, self.expire)
+
+    def expire(self):
+        self.reset()
+        self.status.set(
+            "15초가 지나 표시와 승인을 해제했습니다. 다시 찾기를 눌러 주세요."
+        )
 
     def act(self):
         if not self.list.curselection():
             return self.cancel()
         hwnd = self.windows[self.combo.current()][0]
         try:
-            target = self.pending.take(hwnd, self.rows[self.list.curselection()[0]])
+            target, deadline = self.pending.consume(
+                hwnd, self.rows[self.list.curselection()[0]]
+            )
             self.reset()
             self.root.update_idletasks()
-            windows.click(hwnd, target)
-            self.status.set(
-                "Click sent · 클릭을 보냈습니다. 화면에서 결과를 확인하세요."
-            )
-        except Exception as exc:
+            self.status.set(windows.click(hwnd, target, deadline=deadline))
+        except (ValueError, RuntimeError) as exc:
             self.reset()
-            self.status.set(f"Stopped · 중단됨. 다시 찾으세요. {str(exc)[:90]}")
+            self.status.set(f"중단했습니다. {str(exc)[:90]}")
+        except Exception:  # noqa: BLE001 - do not expose private provider errors
+            self.reset()
+            self.status.set("입력 결과를 확인할 수 없습니다. 화면을 직접 확인하세요.")
 
 
-def main():
+def main(ask=guide):
     windows.enable_dpi()
     root = tk.Tk()
-    App(root)
+    App(root, ask)
     root.mainloop()
 
 

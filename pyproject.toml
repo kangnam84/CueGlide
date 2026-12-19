@@ -1,11 +1,19 @@
 [build-system]
-requires = ["setuptools>=69"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "cueglide"
-version = "0.1.0"
-description = "Point first. Click once. A bilingual Windows desktop assistant."
+version = "0.2.0"
+description = "Dokkaebi, a Korean-first Windows guide with single-click confirmation."
+license = "Apache-2.0"
+license-files = [
+    "LICENSE",
+    "NOTICE",
+    "third_party/OpenUltron/LICENSE",
+    "third_party/OpenUltron/NOTICE",
+    "third_party/UFO/LICENSE",
+]
 requires-python = ">=3.11"
 dependencies = ["uiautomation==2.0.29; sys_platform == 'win32'"]
 readme = "README.md"

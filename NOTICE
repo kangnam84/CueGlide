@@ -1,0 +1,18 @@
+DOKKAEBI (CueGlide)
+Copyright 2026 CueGlide contributors
+
+OpenUltron (Apache-2.0) is a separately installed host. The Dokkaebi
+launcher changes reply routing in its own process. It does not distribute
+modified OpenUltron source. The host's original LICENSE and NOTICE,
+including OpenJarvis attribution, are reproduced in third_party/OpenUltron.
+References in that NOTICE to assets and models describe the host.
+
+Microsoft UFO
+Copyright (c) Microsoft Corporation.
+MIT License reproduced in third_party/UFO/LICENSE.
+Reference: https://github.com/microsoft/UFO/tree/eae3c0a8d168c47cb10df0652e293e092eda1078
+Design changes relative to TextControlFilter: Dokkaebi independently
+implements Korean target resolution with normalized label and alias
+matching. A candidate does not authorize a click. No modified UFO source
+is distributed. The separate replay benchmark reads upstream methods at
+run time.

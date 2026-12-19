@@ -1,4 +1,6 @@
-# CueGlide
+# 도깨비 · DOKKAEBI (CueGlide)
+
+**[한국어 사용법과 OpenUltron 실행](README.ko.md)** · [Licenses](docs/licensing.md) · [Korean benchmark](docs/korean-results.md)
 
 **Find a control in a Windows app. See where it is. Decide whether to click.**
 
@@ -9,6 +11,10 @@
 CueGlide draws a mint outline around a named button, tab or link in an existing window. Your mouse stays put. Want help clicking it? Choose **Act**, inspect the violet outline, then confirm one left click within 15 seconds.
 
 **Windows desktop preview · English and Korean · No account or model needed for Find**
+
+## OpenUltron guide mode
+
+Run `Dokkaebi.cmd "D:\Apps\OpenUltron"` with a trusted installation containing its own .venv, Tk and uiautomation. The launcher imports the installed brain and routes its reply events to the native guide panel in this process only. The original HUD, Pilot, voice and automatic tool execution stay outside this mode. The standalone demo below uses the same panel without the host.
 
 ## Try it
 
@@ -25,7 +31,7 @@ py -3 -m venv .venv
 3. Choose **Act** and press **Esc** in CueGlide. Nothing should change.
 4. Choose **Act** again, then **Click once**. Watch the checkbox change.
 
-To try your own app, leave it visible, choose **Refresh**, pick its window, and enter part of a button name. **Find** with an empty field lists accessible controls. Select a row to highlight it. Duplicate labels stay separate.
+To try your own app, leave it visible, choose **새로고침**, pick its window, and enter a whole button name or supported alias. **Find** with an empty field lists accessible controls. Select a row to highlight it. Duplicate labels stay separate.
 
 ## Ask a local model
 
@@ -42,13 +48,13 @@ Use **Ask AI** and review the destination. If required, supply `CUEGLIDE_API_KEY
 ## Limits worth knowing
 
 - This preview handles a single control at a time. It does not type, dictate, navigate sequences or decide whether a transaction is appropriate.
-- Windows UI Automation must expose a named, enabled control. Custom canvases, elevated apps, hidden tabs and some browser controls may be unavailable. The scan skips edit fields and password nodes and is bounded to 200 targets.
+- Windows UI Automation must expose a named, enabled control. Custom canvases, elevated apps, hidden tabs and some browser controls may be unavailable. The scan skips password nodes and edit fields except recognized browser toolbar address bars and is bounded to 200 targets.
 - Guide outlines a snapshot. Run Find again after scrolling. Act checks the foreground window, control identity, bounding box and hit point before sending input. A page can still change during a click. Avoid sensitive actions. The result message confirms input dispatch only.
 - Press Esc while CueGlide has focus to clear a preview. Moving the pointer during the final check can also cancel the click.
 
 ## Evidence and origins
 
-The [replay](docs/comparison.md) compares specific Windows-MCP and Microsoft UFO input methods on synthetic targets. [Clicky](docs/guide.md) inspired the separate visual guide. [OpenUltron](https://github.com/codeWithNitish01/OpenUltron) inspired the experiment after a Korean browser command got stuck in a confirmation loop. CueGlide uses its own Windows UI Automation adapter. The app does not require those projects or a browser extension.
+The [replay](docs/comparison.md) compares specific Windows-MCP and Microsoft UFO input methods on synthetic targets. [Clicky](docs/guide.md) inspired the separate visual guide. [OpenUltron](https://github.com/codeWithNitish01/OpenUltron) inspired the experiment after a Korean browser command got stuck in a confirmation loop. CueGlide uses its own Windows UI Automation adapter. The standalone demo does not require those projects or a browser extension.
 
 ```powershell
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v

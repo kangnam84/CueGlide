@@ -1,4 +1,5 @@
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 
 from cueglide.core import Pending, Target, matches
 from cueglide.planner import parse
@@ -16,6 +17,26 @@ class Tests(unittest.TestCase):
         self.assertEqual(self.p.take(1, self.a), self.a)
         with self.assertRaises(ValueError):
             self.p.take(1, self.a)
+
+    def test_parallel_approval_carries_original_expiry(self):
+        self.p.arm(1, self.a)
+        self.clock = 14
+
+        def confirm(_):
+            try:
+                return self.p.consume(1, self.a)
+            except ValueError:
+                return None
+
+        with ThreadPoolExecutor(max_workers=4) as workers:
+            accepted = list(filter(None, workers.map(confirm, range(16))))
+        self.assertEqual(accepted, [(self.a, 15)])
+
+    def test_cancel_invalidates_preview(self):
+        self.p.arm(1, self.a)
+        self.p.clear()
+        with self.assertRaises(ValueError):
+            self.p.consume(1, self.a)
 
     def test_changed(self):
         for hwnd, target in [(2, self.a), (1, self.b)]:

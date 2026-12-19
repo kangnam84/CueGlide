@@ -6,6 +6,111 @@ import sys
 import time
 import unittest
 from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+
+@unittest.skipUnless(sys.platform == "win32", "requires Win32 structure definitions")
+class SimulatedDesktop(unittest.TestCase):
+    """All Win32 and UIA calls are fakes. Never interact with the real pointer."""
+
+    def setUp(self):
+        from cueglide import windows
+
+        self.api = windows
+        self.user = self.enterContext(patch.object(windows, "user"))
+        self.auto = MagicMock()
+        self.enterContext(patch.dict(sys.modules, {"uiautomation": self.auto}))
+        self.enterContext(patch.object(windows, "time"))
+        self.enterContext(patch.object(windows, "_pid", return_value=1234567))
+        self.enterContext(patch.object(windows, "_title", return_value="Example"))
+        self.user.GetForegroundWindow.return_value = 11
+        self.user.WindowFromPoint.return_value = 12
+        self.user.GetAncestor.return_value = 11
+        self.user.GetAsyncKeyState.return_value = 0
+        self.user.MonitorFromPoint.return_value = 2
+        self.user.SendInput.return_value = 2
+        self.user.GetCursorPos.side_effect = self.read_position
+        bounds = windows.w.RECT(-1920, -200, 0, 880)
+        self.window = ((11, 1234567, "Example", (-1920, -200, 0, 880), 144), bounds)
+        self.enterContext(patch.object(windows, "_window", return_value=self.window))
+        self.hit = SimpleNamespace(
+            ControlTypeName="CheckBoxControl",
+            IsPassword=False,
+            IsOffscreen=False,
+            IsEnabled=True,
+            Name="모양",
+            GetRuntimeId=lambda: [1, 2],
+            BoundingRectangle=windows.w.RECT(-1800, -100, -1600, -50),
+            GetTogglePattern=lambda: SimpleNamespace(ToggleState=0),
+        )
+        self.auto.ControlFromPoint.return_value = self.hit
+        self.target = windows._target(self.hit, self.window)
+
+    @staticmethod
+    def read_position(ptr):
+        ptr._obj.x, ptr._obj.y = -1700, -75
+        return True
+
+    def test_negative_monitor_and_observed_toggle(self):
+        def dispatch(*args):
+            self.hit.GetTogglePattern = lambda: SimpleNamespace(ToggleState=1)
+            return 2
+
+        self.user.SendInput.side_effect = dispatch
+        self.assertIn("선택됨", self.api.click(11, self.target))
+        self.user.SetCursorPos.assert_called_once_with(-1700, -75)
+        self.user.SendInput.assert_called_once()
+
+    def test_no_change_is_not_success(self):
+        self.assertIn("확인할 수 없습니다", self.api.click(11, self.target))
+        self.user.SendInput.assert_called_once()
+
+    def test_unrelated_focus_cannot_be_stolen(self):
+        self.user.GetForegroundWindow.return_value = 31
+        self.assertRaises(RuntimeError, self.api.click, 11, self.target)
+        self.user.SetForegroundWindow.assert_not_called()
+        self.user.SetCursorPos.assert_not_called()
+        self.user.SendInput.assert_not_called()
+
+    def test_hover_reveals_overlay(self):
+        self.user.GetAncestor.side_effect = [11, 55]
+        self.assertRaises(RuntimeError, self.api.click, 11, self.target)
+        self.user.SendInput.assert_not_called()
+
+    def test_expiry_during_validation(self):
+        self.api.time.monotonic.side_effect = [12, 13, 15]
+        self.assertRaises(RuntimeError, self.api.click, 11, self.target, deadline=15)
+        self.user.SendInput.assert_not_called()
+
+    def test_monitor_changed_or_missing(self):
+        for monitor in (None, 3):
+            self.user.MonitorFromPoint.return_value = monitor
+            self.assertRaises(RuntimeError, self.api.click, 11, self.target)
+        self.user.SetCursorPos.assert_not_called()
+        self.user.SendInput.assert_not_called()
+
+    def test_browser_toolbar_only(self):
+        self.hit.ControlTypeName = "EditControl"
+        root = SimpleNamespace(
+            NativeWindowHandle=11,
+            ClassName="Chrome_WidgetWin_1",
+            ControlTypeName="WindowControl",
+        )
+        toolbar = SimpleNamespace(
+            ControlTypeName="ToolBarControl",
+            NativeWindowHandle=0,
+            GetParentControl=lambda: root,
+        )
+        self.hit.GetParentControl = lambda: toolbar
+        self.hit.Name = "페이지에서 찾기"
+        self.assertIsNone(self.api._target(self.hit, self.window))
+        self.hit.Name = "주소 및 검색창"
+        self.assertEqual(self.api._target(self.hit, self.window).role, "Edit")
+        toolbar.GetParentControl = lambda: SimpleNamespace(
+            ControlTypeName="DocumentControl"
+        )
+        self.assertIsNone(self.api._target(self.hit, self.window))
 
 
 @unittest.skipUnless(
@@ -42,9 +147,10 @@ class WindowsIntegration(unittest.TestCase):
                     windows.click(hwnd, target)
                 self.assertEqual(user.SendMessageW(box, 0xF0, 0, 0), 0)
                 current = next(t for t in windows.snapshot(hwnd) if t.label == label)
-                windows.click(hwnd, current)
+                result = windows.click(hwnd, current)
                 time.sleep(0.2)
                 self.assertEqual(user.SendMessageW(box, 0xF0, 0, 0), 1)
+                self.assertIn("선택됨", result)
                 user.PostMessageW(hwnd, 0x10, 0, 0)  # WM_CLOSE
                 self.assertEqual(fixture.wait(timeout=4), 0)
             finally:
