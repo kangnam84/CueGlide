@@ -1,0 +1,60 @@
+# CueGlide
+
+**Find a control in a Windows app. See where it is. Decide whether to click.**
+
+[한국어 안내](README.ko.md) · [Try the practice window](#try-it) · [Pointer comparison](docs/comparison.md) · [Design notes](docs/guide.md)
+
+![Illustration of Guide and Act on a fictional settings window](docs/cueglide.svg)
+
+CueGlide draws a mint outline around a named button, tab or link in an existing window. Your mouse stays put. Want help clicking it? Choose **Act**, inspect the violet outline, then confirm one left click within 15 seconds.
+
+**Windows desktop preview · English and Korean · No account or model needed for Find**
+
+## Try it
+
+On Windows 10/11 with Python 3.11–3.13 and Tk, [download the source](https://github.com/kangnam84/CueGlide/archive/refs/heads/main.zip), extract it, and double-click **Start.cmd**. The launcher creates a project-local environment on first run and installs the Windows UI Automation dependency from PyPI. Or use PowerShell in the extracted folder.
+
+```powershell
+py -3 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install .
+.\.venv\Scripts\python.exe -m cueglide
+```
+
+1. Click **Practice**. A separate window opens with a disposable **Appearance / 모양** checkbox.
+2. Check the mint outline. The checkbox should still be empty. Move the two windows apart if they overlap.
+3. Choose **Act** and press **Esc** in CueGlide. Nothing should change.
+4. Choose **Act** again, then **Click once**. Watch the checkbox change.
+
+To try your own app, leave it visible, choose **Refresh**, pick its window, and enter part of a button name. **Find** with an empty field lists accessible controls. Select a row to highlight it. Duplicate labels stay separate.
+
+## Ask a local model
+
+For a question like “Where do I change the theme?”, configure an OpenAI-compatible chat endpoint such as vLLM. Replace these examples with your base URL and served model name.
+
+```powershell
+$env:CUEGLIDE_BASE_URL = "http://127.0.0.1:8000/v1"
+$env:CUEGLIDE_MODEL = "your-served-model"
+.\.venv\Scripts\python.exe -m cueglide
+```
+
+Use **Ask AI** and review the destination. If required, supply `CUEGLIDE_API_KEY` via your environment. **Find** runs locally. **Ask AI** sends your question and up to 100 control names and roles from the selected window after confirmation. Labels may include private text. Use a trusted endpoint and HTTPS for remote servers. The model can nominate one existing index. It cannot supply coordinates, scripts, or click permissions.
+
+## Limits worth knowing
+
+- This preview handles a single control at a time. It does not type, dictate, navigate sequences or decide whether a transaction is appropriate.
+- Windows UI Automation must expose a named, enabled control. Custom canvases, elevated apps, hidden tabs and some browser controls may be unavailable. The scan skips edit fields and password nodes and is bounded to 200 targets.
+- Guide outlines a snapshot. Run Find again after scrolling. Act checks the foreground window, control identity, bounding box and hit point before sending input. A page can still change during a click. Avoid sensitive actions. The result message confirms input dispatch only.
+- Press Esc while CueGlide has focus to clear a preview. Moving the pointer during the final check can also cancel the click.
+
+## Evidence and origins
+
+The [replay](docs/comparison.md) compares specific Windows-MCP and Microsoft UFO input methods on synthetic targets. [Clicky](docs/guide.md) inspired the separate visual guide. [OpenUltron](https://github.com/codeWithNitish01/OpenUltron) inspired the experiment after a Korean browser command got stuck in a confirmation loop. CueGlide uses its own Windows UI Automation adapter. The app does not require those projects or a browser extension.
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+.\.venv\Scripts\python.exe benchmark/replay.py
+```
+
+The replay fetches two pinned source files. To exercise a real mouse click on the disposable checkbox, set `CUEGLIDE_LIVE_TEST=1` before running the tests on an unlocked Windows desktop.
+
+**Found a control that is hard to point at?** Share the app version, display scaling, control type and expected result in an issue. Please omit window titles, private screenshots and credentials.

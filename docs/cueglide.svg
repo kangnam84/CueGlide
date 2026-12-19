@@ -1,0 +1,119 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 500" width="1120" height="500" role="img" aria-labelledby="title description">
+  <title id="title">CueGlide · Point first. Click once.</title>
+  <desc id="description">Illustrative demo. Guide outlines Appearance without moving the white pointer. Act requests confirmation. Only after approval does the pointer move and click Appearance.</desc>
+  <defs>
+    <radialGradient id="light" cx="80%" cy="10%" r="85%">
+      <stop stop-color="#25213f"/><stop offset="1" stop-color="#0b101b"/>
+    </radialGradient>
+    <pattern id="grid" width="20" height="20" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#baa8ff" opacity=".22"/>
+    </pattern>
+    <linearGradient id="surface" x2=".9" y2="1">
+      <stop stop-color="#202439"/><stop offset="1" stop-color="#131827"/>
+    </linearGradient>
+    <path id="pointer" d="M0 0 3 27 10 20 16 32 22 29 16 17 26 16Z" stroke-linejoin="round"/>
+    <path id="chevron" d="m0 0 5 5-5 5"/>
+    <style>
+      text { font-family: 'Segoe UI',Arial,sans-serif; fill:#f4f8ff }
+      .small { font-size:16px; font-weight:500; fill:#b5bed6 }
+      .caps { font-family:Consolas,monospace; font-size:13px; letter-spacing:2px; font-weight:bold }
+      .fresh { fill:#7bf6cf }
+      .lilac { fill:#c1acff }
+      .icons { stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round; fill:none; stroke:#a9b3d1 }
+      .guide { animation:guide 10s infinite }
+      .preview { opacity:0; animation:preview 10s infinite }
+      .approved { opacity:0; animation:approved 10s infinite }
+      .cursor { animation:glide 10s ease-in-out infinite }
+      .ring { opacity:0; transform-origin:0 0; animation:ring 10s ease-out infinite }
+      .focus { animation:focus 10s infinite }
+      @keyframes guide { 0%,32%,100% {opacity:1} 35%,97% {opacity:0} }
+      @keyframes preview { 0%,35%,61%,100% {opacity:0} 38%,58% {opacity:1} }
+      @keyframes approved { 0%,61%,97%,100% {opacity:0} 64%,94% {opacity:1} }
+      @keyframes glide {
+        0%,68%,100% {transform:translate(0,0)}
+        79%,94% {transform:translate(-111px,-92px)}
+      }
+      @keyframes ring {
+        0%,79% {opacity:0;transform:scale(.3)}
+        80% {opacity:1}
+        89%,100% {opacity:0;transform:scale(1.6)}
+      }
+      @keyframes focus {0%,32%,79%,100% {stroke:#7bf6cf} 38%,70% {stroke:#c1acff} 81% {stroke:#fff} 85% {stroke:#7bf6cf} }
+      @media (prefers-reduced-motion:reduce) { .guide,.preview,.approved,.cursor,.ring,.focus {animation:none} }
+    </style>
+  </defs>
+  <rect width="1120" height="500" rx="26" fill="url(#light)"/>
+  <rect x="447" y="10" width="660" height="480" rx="25" fill="url(#grid)"/>
+  <g transform="translate(49 44)">
+    <circle cx="17" cy="17" r="17" fill="#7bf6cf"/>
+    <path d="M8 8 12 27 17 18 26 14Z" fill="#0b101b"/>
+    <text x="46" y="26" font-size="26" font-weight="700" letter-spacing="-.8">CueGlide</text>
+  </g>
+  <g font-size="68" font-weight="700" letter-spacing="-3">
+    <text x="46" y="175">Point first.</text>
+    <text x="46" y="248" class="fresh">Click once.</text>
+  </g>
+  <g font-size="20">
+    <text x="49" y="316" class="fresh" font-weight="bold">Guide</text>
+    <text x="126" y="316">See exactly where to go.</text>
+    <text x="49" y="355" class="lilac" font-weight="bold">Act</text>
+    <text x="126" y="355">Approve a single click.</text>
+  </g>
+  <path d="M50 409H406" stroke="#343a50"/>
+  <text x="50" y="447" class="caps" style="fill:#a4afca">WINDOWS  /  ILLUSTRATIVE DEMO</text>
+  <rect x="477" y="54" width="594" height="396" rx="20" fill="#070a14" opacity=".5"/>
+  <rect x="477" y="44" width="594" height="396" rx="20" stroke="#454962" fill="url(#surface)"/>
+  <path d="M477 97H1071" stroke="#373b52"/>
+  <path fill="#baa5ff" d="m517 57 3 10 10 3-10 3-3 10-3-10-10-3 10-3Z"/>
+  <text x="542" y="76" font-size="17" font-weight="600">Northstar</text>
+  <path d="M935 71h13m35-6h11v11h-11zm46 0 11 11m0-11-11 11" class="icons"/>
+  <text x="512" y="145" font-size="29" font-weight="600">Settings</text>
+  <g fill="#252c40" stroke="#343a51">
+    <rect x="511" y="166" width="526" height="50" rx="10"/>
+    <rect x="511" y="226" width="526" height="50" rx="10" fill="#193739"/>
+    <rect x="511" y="286" width="526" height="50" rx="10"/>
+  </g>
+  <g class="icons">
+    <circle cx="542" cy="186" r="4"/>
+    <path d="M534 199a8 7 0 0 1 16 0"/>
+    <circle cx="542" cy="251" r="10" stroke="#7bf6cf"/>
+    <path d="M542 241a10 10 0 0 1 0 20Z" fill="#7bf6cf" stroke="none"/>
+    <path d="M534 312v-4a8 8 0 0 1 16 0v4l2 4h-20zm5 7q3 4 6 0"/>
+    <use href="#chevron" x="1006" y="186"/>
+    <use href="#chevron" x="1006" y="246"/>
+    <use href="#chevron" x="1006" y="306"/>
+  </g>
+  <g font-size="18">
+    <text x="570" y="197">Account</text>
+    <text x="570" y="257" class="fresh" font-weight="600">Appearance</text>
+    <text x="570" y="317">Notifications</text>
+  </g>
+  <rect x="510" y="225" width="528" height="52" rx="11" fill="none" stroke="#7bf6cf" stroke-width="2.5" class="focus"/>
+  <g class="guide">
+    <path d="m826 251 12-10v20Z" fill="#7bf6cf"/>
+    <rect x="835" y="236" width="142" height="30" rx="7" fill="#7bf6cf"/>
+    <text x="906" y="256" text-anchor="middle" style="fill:#112725" font-size="16" font-weight="700">Theme settings</text>
+  </g>
+  <rect x="499" y="358" width="550" height="62" rx="13" fill="#0d1221" stroke="#383e56"/>
+  <g class="guide">
+    <text x="522" y="394" class="caps fresh">GUIDE</text>
+    <text x="601" y="395" font-size="18">Where do I change the theme?</text>
+  </g>
+  <g class="preview">
+    <text x="522" y="394" class="caps lilac">ACT</text>
+    <text x="578" y="395" font-size="18">Click Appearance?</text>
+    <text x="819" y="394" class="small">Cancel</text>
+    <rect x="900" y="371" width="130" height="36" rx="9" fill="#c1acff"/>
+    <text x="965" y="395" text-anchor="middle" font-size="17" font-weight="700" style="fill:#161423">Confirm</text>
+  </g>
+  <g class="approved">
+    <path d="m522 389 6 6 13-14" class="icons" style="stroke:#7bf6cf;stroke-width:3"/>
+    <text x="559" y="395" font-size="18">Approved to click Appearance once.</text>
+  </g>
+  <g transform="translate(831 251)">
+    <circle r="21" class="ring" fill="none" stroke="#7bf6cf" stroke-width="2"/>
+  </g>
+  <g transform="translate(942 343)">
+    <g class="cursor"><use href="#pointer" stroke="#0a1020" stroke-width="2.5" fill="#fff"/></g>
+  </g>
+</svg>

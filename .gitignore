@@ -1,0 +1,11 @@
+.lab/
+.venv/
+.env*
+__pycache__/
+*.egg-info/
+dist/
+build/
+*.log
+*.local.*
+.pytest_cache/
+.ruff_cache/
