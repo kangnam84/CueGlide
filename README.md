@@ -29,7 +29,7 @@ py -3 -m venv .venv
 1. Click **Practice**. A separate window opens with a disposable **Appearance / 모양** checkbox.
 2. Check the mint outline. The checkbox should still be empty. Move the two windows apart if they overlap.
 3. Choose **Act** and press **Esc** in CueGlide. Nothing should change.
-4. Choose **Act** again, then **Click once**. Watch the checkbox change.
+4. Choose **Find** again to refresh the cancelled selection, then **Act** and **Click once**. Watch the checkbox change.
 
 To try your own app, leave it visible, choose **새로고침**, pick its window, and enter a whole button name or supported alias. **Find** with an empty field lists accessible controls. Select a row to highlight it. Duplicate labels stay separate.
 

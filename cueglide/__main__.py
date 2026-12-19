@@ -163,7 +163,7 @@ class App:
         ).pack(fill="x")
         self.refresh()
 
-    def cancel(self):
+    def _disarm(self):
         self.epoch += 1
         self.ring.hide()
         self.pending.clear()
@@ -174,14 +174,22 @@ class App:
         self.status.set("대기 중입니다. 창과 찾을 항목을 선택하세요.")
 
     def reset(self):
-        self.cancel()
+        self._disarm()
         self.list.delete(0, "end")
         self.rows = []
 
+    def cancel(self):
+        self.reset()
+        self.status.set("취소했습니다. 새 위치를 확인하려면 찾기를 눌러 주세요.")
+
     def practice(self):
+        self.reset()
+        epoch = self.epoch
         if not any(title == "CueGlide Practice" for _, title in windows.list_windows()):
             subprocess.Popen([sys.executable, "-m", "cueglide.practice"])
-        self.root.after(800, lambda: self.refresh(True))
+        self.root.after(
+            800, lambda: self.refresh(True) if self.epoch == epoch else None
+        )
 
     def refresh(self, practice=False):
         self.reset()
@@ -199,6 +207,7 @@ class App:
 
     def find(self, ai):
         self.reset()
+        epoch = self.epoch
         index = self.combo.current()
         if index < 0:
             self.status.set("먼저 창을 선택하거나 연습을 눌러 보세요.")
@@ -231,18 +240,29 @@ class App:
                 f"Send question and up to 100 control labels to {host}?\n질문과 컨트롤 이름을 이 서버에 보낼까요?",
             ):
                 return
-        self.status.set("Reading controls… · 화면 요소 확인 중")
-        epoch = self.epoch
+        if epoch != self.epoch or index != self.combo.current():
+            return
+        self.status.set("선택한 창의 항목을 확인하고 있습니다.")
         deadline = time.monotonic() + (30 if ai else 10)
         results = queue.Queue()
 
+        def current():
+            return epoch == self.epoch and time.monotonic() < deadline
+
+        def select(question, targets):
+            if not current():
+                raise ValueError("취소된 요청입니다.")
+            return planner.choose(question, targets)
+
         def work():
+            if not current():
+                return
             try:
                 results.put(
                     self.ask(
                         query,
                         lambda: windows.snapshot(hwnd),
-                        planner.choose if ai else None,
+                        select if ai else None,
                     )
                 )
             except Exception:  # noqa: BLE001 - do not expose private provider errors
@@ -274,9 +294,9 @@ class App:
         receive()
 
     def preview(self, arm):
-        self.cancel()
+        self._disarm()
         if not self.list.curselection():
-            self.status.set("Select a control · 먼저 항목을 선택하세요")
+            self.status.set("찾기를 누르고 목록에서 항목 하나를 선택하세요.")
             return
         target = self.rows[self.list.curselection()[0]]
         self.ring.show(target, VIOLET if arm else MINT)
@@ -284,15 +304,21 @@ class App:
             self.pending.arm(self.windows[self.combo.current()][0], target)
             self.confirm.configure(state="normal")
             self.status.set(
-                f"보라색 위치를 확인하고 15초 안에 1회 클릭 또는 취소하세요.\n{target.label}"
+                "선택한 창과 표시 위치를 확인하세요.\n15초 안에 1회 클릭을 누르거나 Esc로 취소하세요."
             )
         else:
             self.status.set(
-                f"위치만 표시합니다. 필요하면 실행 준비를 누르세요.\n{target.label}"
+                "위치만 표시합니다. 필요하면 실행 준비를 누르세요.\n확실하지 않으면 Esc로 취소하세요."
             )
         self.timer = self.root.after(15000, self.expire)
 
     def expire(self):
+        if not self.pending.item:
+            self._disarm()
+            self.status.set(
+                "위치 표시가 끝났습니다. 다른 항목을 선택하거나 다시 찾으세요."
+            )
+            return
         self.reset()
         self.status.set(
             "15초가 지나 표시와 승인을 해제했습니다. 다시 찾기를 눌러 주세요."
@@ -307,7 +333,10 @@ class App:
                 hwnd, self.rows[self.list.curselection()[0]]
             )
             self.reset()
+            epoch = self.epoch
             self.root.update_idletasks()
+            if epoch != self.epoch:
+                return
             self.status.set(windows.click(hwnd, target, deadline=deadline))
         except (ValueError, RuntimeError) as exc:
             self.reset()

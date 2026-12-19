@@ -22,6 +22,7 @@ class SimulatedDesktop(unittest.TestCase):
         self.auto = MagicMock()
         self.enterContext(patch.dict(sys.modules, {"uiautomation": self.auto}))
         self.enterContext(patch.object(windows, "time"))
+        windows.time.monotonic.return_value = 0
         self.enterContext(patch.object(windows, "_pid", return_value=1234567))
         self.enterContext(patch.object(windows, "_title", return_value="Example"))
         self.user.GetForegroundWindow.return_value = 11
@@ -74,13 +75,90 @@ class SimulatedDesktop(unittest.TestCase):
         self.user.SendInput.assert_not_called()
 
     def test_hover_reveals_overlay(self):
-        self.user.GetAncestor.side_effect = [11, 55]
+        self.user.GetAncestor.side_effect = [11, 11, 55]
         self.assertRaises(RuntimeError, self.api.click, 11, self.target)
+        self.user.SetCursorPos.assert_called_once()
         self.user.SendInput.assert_not_called()
 
     def test_expiry_during_validation(self):
-        self.api.time.monotonic.side_effect = [12, 13, 15]
+        self.api.time.monotonic.side_effect = [14, 14, 14.5, 15]
         self.assertRaises(RuntimeError, self.api.click, 11, self.target, deadline=15)
+        self.user.SetCursorPos.assert_called_once()
+        self.user.SendInput.assert_not_called()
+
+    def test_slow_provider_expires_even_with_time_on_approval(self):
+        self.api.time.monotonic.side_effect = [0, 0, 3]
+        self.assertRaises(RuntimeError, self.api.click, 11, self.target, deadline=15)
+        self.user.SetCursorPos.assert_not_called()
+        self.user.SendInput.assert_not_called()
+
+    def test_user_motion_while_reading_is_not_overwritten(self):
+        def moved(ptr):
+            self.read_position(ptr)
+            ptr._obj.x += 1
+            return True
+
+        def inspect(*_):
+            self.user.GetCursorPos.side_effect = moved
+            return self.hit
+
+        self.auto.ControlFromPoint.side_effect = inspect
+        self.assertRaisesRegex(RuntimeError, "포인터", self.api.click, 11, self.target)
+        self.user.SetCursorPos.assert_not_called()
+        self.user.SendInput.assert_not_called()
+
+    def test_focus_lost_during_final_lookup(self):
+        self.user.GetForegroundWindow.side_effect = [11, 11, 11, 11, 22]
+        self.assertRaisesRegex(RuntimeError, "포커스", self.api.click, 11, self.target)
+        self.user.SetCursorPos.assert_called_once()
+        self.user.SendInput.assert_not_called()
+
+    def test_same_name_same_place_different_runtime_id(self):
+        self.hit.GetRuntimeId = lambda: [3, 4]
+        self.assertRaises(RuntimeError, self.api.click, 11, self.target)
+        self.user.SetCursorPos.assert_not_called()
+        self.user.SendInput.assert_not_called()
+
+    def test_window_changed_during_final_lookup(self):
+        identity, bounds = self.window
+        changed = ((*identity[:-1], 192), bounds)
+        self.api._window.side_effect = [self.window, self.window, changed]
+        self.assertRaises(RuntimeError, self.api.click, 11, self.target)
+        self.user.SendInput.assert_not_called()
+
+    def test_busy_click_fails_without_queuing(self):
+        def dispatch(*_):
+            self.assertRaisesRegex(
+                RuntimeError, "처리 중", self.api.click, 11, self.target
+            )
+            return 2
+
+        self.user.SendInput.side_effect = dispatch
+        self.api.click(11, self.target)
+        self.user.SendInput.assert_called_once()
+
+    def test_moved_checkbox_is_not_observed_as_success(self):
+        def dispatch(*_):
+            self.hit.GetTogglePattern = lambda: SimpleNamespace(ToggleState=1)
+            self.hit.BoundingRectangle.left += 1
+            return 2
+
+        self.user.SendInput.side_effect = dispatch
+        self.assertIn("확인할 수 없습니다", self.api.click(11, self.target))
+        self.user.SendInput.assert_called_once()
+
+    def test_partial_dispatch_is_reported_without_retry(self):
+        self.user.SendInput.return_value = 1
+        self.assertRaisesRegex(RuntimeError, "일부", self.api.click, 11, self.target)
+        self.user.SendInput.assert_called_once()
+
+    def test_held_key_during_final_lookup(self):
+        def inspect(*_):
+            self.user.GetAsyncKeyState.side_effect = lambda vk: -1 if vk == 17 else 0
+            return self.hit
+
+        self.auto.ControlFromPoint.side_effect = inspect
+        self.assertRaises(RuntimeError, self.api.click, 11, self.target)
         self.user.SendInput.assert_not_called()
 
     def test_monitor_changed_or_missing(self):

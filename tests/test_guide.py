@@ -104,6 +104,13 @@ class OpenUltron(unittest.TestCase):
         panel.cancel()
         self.assertIsNone(panel.pending.item)
         self.assertFalse(windows.user.SendMessageW(box, 0xF0, 0, 0))
+        self.assertFalse(panel.rows)
+        panel.find(False)
+        until = time.monotonic() + 10
+        while not panel.rows and time.monotonic() < until:
+            root.update()
+            time.sleep(0.03)
+        self.assertEqual(len(panel.rows), 1, panel.status.get())
         panel.preview(True)
         root.update()
         panel.confirm.invoke()

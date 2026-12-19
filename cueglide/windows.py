@@ -4,7 +4,9 @@ import ctypes as c
 import os
 import time
 from ctypes import wintypes as w
+from dataclasses import replace
 from hashlib import sha256
+from threading import Lock
 
 from .core import Target
 from .dokkaebi import is_address_label
@@ -26,6 +28,8 @@ _ROLES = {
     "TreeItem",
 }
 _ROOT = 2
+_CLICK_LOCK = Lock()
+_MAX_DISPATCH_SECONDS = 2.0
 
 
 def enable_dpi() -> None:
@@ -164,11 +168,7 @@ def snapshot(hwnd: int) -> list[Target]:
     return targets
 
 
-def _validate(auto, hwnd, target, point):
-    # Reject ambiguous hits, including an unrelated child over the target.
-    hit = auto.ControlFromPoint(point.x, point.y)
-    if not hit or _target(hit, _window(hwnd)) != target:
-        raise RuntimeError("항목의 위치나 상태가 달라졌습니다. 다시 미리 보세요.")
+def _check_surface(hwnd, point):
     child = user.WindowFromPoint(point)
     if (
         not child
@@ -176,11 +176,35 @@ def _validate(auto, hwnd, target, point):
         or user.GetForegroundWindow() != hwnd
     ):
         raise RuntimeError("창이 가려졌거나 포커스가 바뀌었습니다. 다시 미리 보세요.")
+    _check_keys()
+
+
+def _check_keys():
     # A held modifier, mouse button or Esc changes the meaning of a click.
     if any(
         user.GetAsyncKeyState(vk) < 0 for vk in (1, 2, 4, 5, 6, 16, 17, 18, 27, 91, 92)
     ):
         raise RuntimeError("누른 키와 마우스 버튼을 놓고 다시 미리 보세요.")
+
+
+def _pointer():
+    actual = w.POINT()
+    if not user.GetCursorPos(c.byref(actual)):
+        raise RuntimeError("포인터 위치를 확인할 수 없습니다. 화면 잠금을 확인하세요.")
+    return actual.x, actual.y
+
+
+def _validate(auto, window, target, point, expected_pointer):
+    identity = window[0]
+    hwnd = identity[0]
+    _check_surface(hwnd, point)
+    hit = auto.ControlFromPoint(point.x, point.y)
+    if not hit or _target(hit, window) != target or _window(hwnd)[0] != identity:
+        raise RuntimeError("항목의 위치나 상태가 달라졌습니다. 다시 미리 보세요.")
+    # A UIA provider can block. Check again before either moving or clicking.
+    _check_surface(hwnd, point)
+    if _pointer() != expected_pointer:
+        raise RuntimeError("포인터가 움직여 클릭을 취소했습니다. 다시 미리 보세요.")
 
 
 class _Mouse(c.Structure):
@@ -216,21 +240,41 @@ def _observe(auto, window, target, point) -> str:
             if target.toggle is not None:
                 hit = auto.ControlFromPoint(point.x, point.y)
                 now = hit and _target(hit, _window(hwnd))
-                if not now or now.key != target.key or now.label != target.label:
+                if (
+                    not now
+                    or replace(now, toggle=target.toggle) != target
+                    or user.GetForegroundWindow() != hwnd
+                ):
                     break
                 if now.toggle in (0, 1) and now.toggle != target.toggle:
                     state = "선택됨" if now.toggle else "선택 해제됨"
                     return f"한 번 클릭한 뒤 체크 상태가 바뀌었습니다({state}). 화면을 확인하세요."
     except Exception:  # noqa: BLE001 - provider failures follow an irreversible dispatch
-        return "클릭을 한 번 보냈지만 항목을 다시 읽지 못했습니다. 화면을 직접 확인하세요."
+        return (
+            "클릭을 한 번 보냈지만 항목을 다시 읽지 못했습니다. 화면을 직접 확인하세요."
+        )
     return "클릭을 한 번 보냈지만 결과를 확인할 수 없습니다. 화면을 직접 확인하세요."
 
 
 def click(hwnd: int, target: Target, *, deadline: float | None = None) -> str:
     """Dispatch one left click after fresh hit tests before and after pointer motion."""
+    if not _CLICK_LOCK.acquire(blocking=False):
+        raise RuntimeError("이미 클릭을 처리 중입니다. 화면에서 결과를 확인하세요.")
+    try:
+        # An approval may still be valid after a slow provider has gone stale.
+        limit = time.monotonic() + _MAX_DISPATCH_SECONDS
+        if deadline is not None:
+            limit = min(limit, deadline)
+        return _dispatch(hwnd, target, limit)
+    finally:
+        _CLICK_LOCK.release()
+
+
+def _dispatch(hwnd, target, deadline):
     import uiautomation as auto
 
     _check_time(deadline)
+    origin = _pointer()
     window = _window(hwnd)
     foreground = user.GetForegroundWindow()
     if foreground != hwnd:
@@ -238,23 +282,21 @@ def click(hwnd: int, target: Target, *, deadline: float | None = None) -> str:
             raise RuntimeError(
                 "다른 창이 활성화됐습니다. 대상 창과 안내 패널을 다시 확인하세요."
             )
+        _check_time(deadline)
+        if user.GetForegroundWindow() != foreground or _pointer() != origin:
+            raise RuntimeError("포커스나 포인터가 바뀌었습니다. 대상 창을 확인하세요.")
+        _check_keys()
         user.SetForegroundWindow(hwnd)
         time.sleep(0.1)
     point = _center(target.rect)
     events = (_Input * 2)(_Input(mouse=_Mouse(flags=2)), _Input(mouse=_Mouse(flags=4)))
     with auto.UIAutomationInitializerInThread():
-        _validate(auto, hwnd, target, point)
+        _validate(auto, window, target, point, origin)
         _check_time(deadline)
         if not user.SetCursorPos(point.x, point.y):
             raise RuntimeError("포인터를 이동할 수 없습니다. 화면 잠금을 확인하세요.")
         time.sleep(0.08)  # hover can reveal a menu, overlay or a different control
-        _validate(auto, hwnd, target, point)
-        actual = w.POINT()
-        if not user.GetCursorPos(c.byref(actual)) or (actual.x, actual.y) != (
-            point.x,
-            point.y,
-        ):
-            raise RuntimeError("포인터가 움직여 클릭을 취소했습니다. 다시 미리 보세요.")
+        _validate(auto, window, target, point, (point.x, point.y))
         _check_time(deadline)
         if user.SendInput(2, events, c.sizeof(_Input)) != 2:
             raise RuntimeError(

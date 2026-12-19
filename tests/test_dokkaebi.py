@@ -136,3 +136,85 @@ class KoreanIntent(unittest.TestCase):
     def test_outside(self):
         with self.assertRaises(ValueError):
             resolve("테스트", self.targets, lambda *_: None)
+
+    def test_polite_location_questions(self):
+        for query, label in [
+            ("혹시 설정 버튼의 위치가 어디인지 알려 주실래요?", "Settings"),
+            ("알림을 켜는 메뉴가 어디에 있을까요?", "Notifications"),
+            ("이 화면에서 도움말 위치만 보여 주세요.", "Help"),
+            ("새 탭 버튼 좀 찾아 주실 수 있나요?", "New tab"),
+            ("인쇄 아이콘을 표시해 주세요", "Print"),
+            ("현재 창에서 검색", "현재 창에서 검색"),
+        ]:
+            with self.subTest(query):
+                target = Target("x", label, "Button", (2, 3, 4, 5))
+                self.assertEqual(resolve(query, [target]), [target])
+
+    def test_malicious_selector_and_omitted_qualifier(self):
+        for query, label in [
+            ("새 이름으로 저장하려면?", "저장"),
+            ("로그인하려면 어디로 가?", "로그아웃"),
+            ("클릭 말고 위치를 알려 줘", "삭제"),
+            ("알림 닫는 방법", "결제"),
+            ("찾는 버튼이 안 보이는데", "주소 표시줄 및 검색 창"),
+            ("사이트 안에서 검색할래", "검색 기록 삭제"),
+            ("이 페이지 기사 읽기", "대화 삭제"),
+            ("영구 삭제가 뭔가요?", "영구 삭제"),
+        ]:
+            target = Target("danger", label, "Button", (1, 2, 3, 4))
+            with self.subTest(query):
+                self.assertEqual(resolve(query, [target], lambda _, ts: ts[0]), [])
+
+    def test_compound_cancel_and_partial_input_preempt_selector(self):
+        selector = Mock()
+        for phrase in [
+            "설정 열고 메일 보내기",
+            "설정 먼저 눌러 줘",
+            "설정 후 알림",
+            "설정 금지",
+            "설정 보여주",
+            "설정 클릭하",
+            "그걸로",
+            "그대로 해",
+            "둘 다 눌러",
+            "영구 삭제\u200b하지 마",
+            "설정\u202e취소",
+            "설\t정",
+            "설정…",
+            "설정 말구",
+            "설정 말고요",
+            "다음에 해",
+            "중지해",
+            "설정이나 저장 혹은 인쇄",
+            "stop then save",
+        ]:
+            with self.subTest(phrase):
+                self.assertTrue(blocked(phrase))
+                self.assertEqual(resolve(phrase, self.targets, selector), [])
+        selector.assert_not_called()
+
+    def test_deferred_excluded_or_undecided_actions(self):
+        for label, phrases in [
+            (
+                "회의 종료",
+                ("를 원치 않습니다", "를 보류해 줘", "할까 말까", "해도 될까요?"),
+            ),
+            ("공유", ("는 제외해", "할 의향이 없어", "는 건너뛰어", "는 나중에")),
+            ("업로드", ("할 생각 없어", "를 미뤄 주세요", "를 거절합니다")),
+            ("인쇄", ("는 생략", "가 필요하지 않아요", "할지 고민이야", "해야 하나?")),
+            ("실행", ("을 원하지 않음", "할 계획은 없어", "을 할 필요가 없어요")),
+            ("Print", (" later", " maybe", " on hold")),
+        ]:
+            target = Target("x", label, "Button", (0, 0, 100, 50))
+            selector = Mock(return_value=target)
+            for suffix in phrases:
+                phrase = label + suffix
+                with self.subTest(phrase):
+                    self.assertTrue(blocked(phrase))
+                    self.assertEqual(resolve(phrase, [target], selector), [])
+            selector.assert_not_called()
+
+    def test_location_question_versus_request_for_advice(self):
+        target = Target("x", "회의 종료", "Button", (0, 0, 100, 50))
+        self.assertEqual(resolve("회의 종료 버튼 어디 있을까요?", [target]), [target])
+        self.assertEqual(resolve("회의 종료 버튼 눌러도 될까요?", [target]), [])
