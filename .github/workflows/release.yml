@@ -42,3 +42,22 @@ jobs:
           name: Dokkaebi-macOS-draft
           path: .lab/macos-package/*.zip
           if-no-files-found: error
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          ls -R dist
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --prerelease --title "Dokkaebi $TAG" \
+            --notes "Windows installer (unsigned) and an unverified macOS draft build. Windows SmartScreen may warn because the installer is not code-signed yet." \
+            dist/Dokkaebi-Windows/*.exe dist/Dokkaebi-macOS-draft/*.zip

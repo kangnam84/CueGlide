@@ -70,6 +70,7 @@ FALLBACK = {
     'server.error.input_unverified':'입력된 내용을 확인하지 못했습니다. 후속 키 입력을 중단했습니다. 입력칸과 대화상자를 직접 확인하세요.',
     'server.error.dialog':'예상치 못한 대화상자가 있습니다: {title}. 직접 확인하고 닫은 뒤 대상을 다시 선택하세요.',
     'server.error.find_first':'먼저 find(query="입력칸 또는 버튼 이름")로 대상을 찾고 click으로 선택한 뒤 다시 요청하세요.',
+    'server.error.window_bound':'이번 요청의 대상 창과 다른 창은 읽거나 조작하지 않았습니다. 사용할 창을 명시해 주세요.',
     'server.error.window_query':'일치하는 창을 특정할 수 없습니다. list_windows로 목록을 확인하고 정확한 창 제목을 사용하세요.',
     'server.error.window_query_mismatch':'요청한 창 이름이 일치하지 않습니다. 이전 전경 창 제안을 확인하세요.',
     'server.agent.completed_input':'{target}에 “{text}” 입력을 완료했습니다.',
@@ -191,14 +192,17 @@ SECRET_LABELS=('카드','card','결제','cvc','cvv','유효기간','보안코드
 PASSWORD_LABELS=('비밀번호','password','passcode','pin','otp','인증번호','보안코드')
 
 def risk_match(text,word):
-    text=_window_text(text); word=_window_text(word)
-    if word.isascii():
-        if word in ('pay','order','withdraw','transfer','purchase','delete','remove'):
-            if text in ('payee name','sender','sender name'): return False
-            exclusion=r'(?!ees?\b)' if word=='pay' else ''
-            return bool(re.search(r'(?<![a-z0-9])'+re.escape(word)+exclusion+r'[a-z]*\b',text))
-        return bool(re.search(r'(?<![a-z0-9])'+re.escape(word)+r'(?![a-z0-9])',text))
-    return word in text
+    raw=str(text); word=_window_text(word)
+    visual=re.sub(r'\u202e([^\u202c]*)(?:\u202c|$)',lambda m:m.group(1)[::-1],raw)
+    for text in {_window_text(raw),_window_text(visual)}:
+        if word.isascii():
+            if word in ('pay','order','withdraw','transfer','purchase','delete','remove'):
+                if text in ('payee name','sender','sender name'): continue
+                exclusion=r'(?!ees?\b)' if word=='pay' else ''
+                if re.search(r'(?<![a-z0-9])'+re.escape(word)+exclusion+r'[a-z]*\b',text): return True
+            elif re.search(r'(?<![a-z0-9])'+re.escape(word)+r'(?![a-z0-9])',text): return True
+        elif word in text: return True
+    return False
 
 def secret_text(text,target=None):
     target=target or {}
@@ -262,9 +266,10 @@ def classify_risk(action,context=None,policy=None):
         if str(args.get('replace','false')).lower()=='true' or selection_overwrite(args,context): rule='high'
         if context.get('_unknown_focus') or canonical_app(str(window.get('app','')))=='explorer' or context.get('_address_focused') or is_address_label(str(target.get('name',''))) or str(window.get('title','')).lower() in ('실행','run'): rule='high'
         if re.search(r'(?i)(?:^|\s)(?:cmd(?:\.exe)?|powershell(?:\.exe)?|pwsh|wsl|bash)(?:\s|$)|https?://[^\s]+\.exe(?:[?#\s]|$)',text): rule='high'
-    keys=str(args.get('keys','')).lower().replace(' ','')
+    keys=_window_text(args.get('keys','')).replace(' ','')
     if name=='press_keys':
-        if any(k in keys.split('+') for k in ('win','lwin','rwin')) or keys=='ctrl+shift+esc': rule='high'
+        if any(k in keys.split('+') for k in ('win','lwin','rwin','windows')) or set(keys.split('+')) in ({'ctrl','shift','esc'},{'ctrl','shift','escape'}): rule='high'
+        if (keys in ('enter','return','submit') or keys.endswith('+enter')) and (context.get('window') or {}).get('hwnd') in context.get('_agent_input_windows',[]): rule='high'
         if keys=='enter' and canonical_app(str((context.get('window') or {}).get('app',''))) in ('explorer','cmd.exe','cmd','powershell.exe','powershell','pwsh.exe','pwsh','wt.exe','windowsterminal.exe','terminal','bash','wsl'): rule='high'
         if keys=='ctrl+v': rule='high'  # Clipboard contents cannot be inspected safely.
         if keys=='enter' and context.get('_paste_target')==[(context.get('window') or {}).get('hwnd'),context.get('target_id')]: rule='high'
@@ -282,9 +287,6 @@ def classify(action,context=None,policy=None):
     if name=='type_text' and (str(args.get('replace','false')).lower()=='true' or selection_overwrite(args,context)):
         plain=dict(args,replace='false'); cleared=dict(context); cleared.pop('_selection',None)
         if classify_risk(dict(action,args=plain),cleared,policy)!='high': return 'unpermitted'
-    if name=='press_keys' and str(args.get('keys','')).lower()=='enter' and context.get('_typed_target')==[(context.get('window') or {}).get('hwnd'),context.get('target_id')]:
-        cleared=dict(context); cleared.pop('_typed_target',None); cleared['_typed_this_turn']=False
-        if classify_risk(action,cleared,policy)!='high': return 'permitted' if context.get('_verified_enter') else 'unpermitted'
     risk=classify_risk(action,context,policy)
     if risk=='high': return 'sensitive'
     if name=='type_text' and file_name_target(context): return 'unpermitted'
@@ -362,7 +364,7 @@ def _type_with_readback(node,action):
             raise DesktopError('partial_input',readback=masked(after,card=not bool(getattr(node,'IsPassword',False)))) from None
         raise
 
-def type_literal(node, text, check, send_unicode, replace=False,chunk_check=None,chunk_before=None,route_emit=None):
+def type_literal(node, text, check, send_unicode, replace=False,chunk_check=None,chunk_before=None,route_emit=None,dispatch=None):
     """Select a literal-write route before writing; never retry a partial write."""
     import logging
     check(); pattern=None
@@ -383,6 +385,7 @@ def type_literal(node, text, check, send_unicode, replace=False,chunk_check=None
     if pattern is not None:
         if chunk_before: chunk_before()
         check()
+        if dispatch: dispatch()
         try: result=pattern.SetValue(text)
         except Exception:
             if pattern.Value!=text: raise
@@ -410,7 +413,7 @@ def _read_control_text(node):
     except Exception: pass
     return None
 
-def verified_literal(node,text,check,send_unicode,replace=False,emit=None):
+def verified_literal(node,text,check,send_unicode,replace=False,emit=None,dispatch=None):
     before=_read_control_text(node)
     observed=before; insertion=None; base=None; selected_route=[None]
     verification_started=time.perf_counter()
@@ -437,7 +440,7 @@ def verified_literal(node,text,check,send_unicode,replace=False,emit=None):
         if emit: emit({'phase':'chunk','ok':ok,'changed':[] if ok else ['입력 필드'],'route':selected_route[0],'ms':round(max(0.0,(time.perf_counter()-verification_started)*1000),6)})
         if not ok: raise DesktopError('input_unverified')
         observed=actual
-    try: route=type_literal(node,text,check,send_unicode,replace=replace,chunk_check=chunk,chunk_before=unchanged,route_emit=lambda route:selected_route.__setitem__(0,route))
+    try: route=type_literal(node,text,check,send_unicode,replace=replace,chunk_check=chunk,chunk_before=unchanged,route_emit=lambda route:selected_route.__setitem__(0,route),dispatch=dispatch)
     except Exception:
         if emit: emit({'phase':'chunk','ok':False,'changed':['입력 필드'],'route':selected_route[0],'ms':round(max(0.0,(time.perf_counter()-verification_started)*1000),6)})
         raise
@@ -606,6 +609,23 @@ def _inside(rect,roi):
     return roi is None or (roi[0]<=rect[0]<rect[2]<=roi[2] and roi[1]<=rect[1]<rect[3]<=roi[3])
 
 class Desktop:
+    def _test_address_readback(self,hwnd,node):
+        """Local fixture observation only; never serialize an unlisted URL."""
+        import os
+        from cueglide.dokkaebi import is_address_label
+        if os.environ.get('DOKKAEBI_LOCAL_TEST_READBACK')!='1': return
+        callback=getattr(self,'address_readback_emit',None)
+        if callback is None or getattr(node,'ControlTypeName','')!='EditControl' or not is_address_label(getattr(node,'Name','')): return
+        try:
+            value=node.GetValuePattern().Value
+            if not isinstance(value,str): value=None
+        except Exception: value=None
+        callback(hwnd,int(time.time()*1000),value)
+    def _input_dispatch(self,kind,hwnd):
+        from cueglide import windows
+        callback=getattr(self,'input_dispatch_emit',None)
+        if callback is not None:
+            callback({'epoch_ms':int(time.time()*1000),'hwnd':int(hwnd),'foreground_hwnd':int(windows.user.GetForegroundWindow()),'kind':kind})
     def __init__(self):
         self._uia_cache=threading.local()
     def _cache_elements(self,hwnd,elements):
@@ -940,7 +960,7 @@ class Desktop:
             exc.values.setdefault('reason_code','dialog' if exc.code=='dialog' else 'focused_element_mismatch')
             raise
         from cueglide import windows
-        try: return windows.click(hwnd,target)
+        try: return windows.click(hwnd,target,dispatch=lambda:self._input_dispatch('click',hwnd))
         except RuntimeError as exc:
             reason='foreground_mismatch' if not self._foreground_belongs(hwnd) else self.verification_point(hwnd,target.rect) or 'click_surface_or_identity'
             if reason=='click_surface_or_identity':
@@ -1004,6 +1024,7 @@ class Desktop:
             windows._check_surface(hwnd,point); check_live()
             self.vision_point_check(hwnd,target['query'],rect)
             events=(windows._Input*2)(windows._Input(mouse=windows._Mouse(flags=2)),windows._Input(mouse=windows._Mouse(flags=4)))
+            self._input_dispatch('click',hwnd)
             if windows.user.SendInput(2,events,c.sizeof(windows._Input))!=2: raise RuntimeError()
             return msg('server.vision.clicked')
         finally: windows._CLICK_LOCK.release()
@@ -1024,6 +1045,7 @@ class Desktop:
             time.sleep(.08); check(); windows._check_surface(hwnd,point)
             if windows._window(hwnd)[0]!=identity or windows._pointer()!=(point.x,point.y): raise RuntimeError()
             events=(windows._Input*2)(windows._Input(mouse=windows._Mouse(flags=2)),windows._Input(mouse=windows._Mouse(flags=4)))
+            self._input_dispatch('click',hwnd)
             if windows.user.SendInput(2,events,c.sizeof(windows._Input))!=2: raise RuntimeError()
             return msg('server.tool.done',label=msg('server.tool.click'))
         finally: windows._CLICK_LOCK.release()
@@ -1071,6 +1093,11 @@ class Desktop:
             if not self._foreground_belongs(hwnd): raise RuntimeError()
             node=auto.GetFocusedControl()
             return {'name':node.Name,'role':node.ControlTypeName.removesuffix('Control'),'is_password':bool(node.IsPassword)}
+    def target_password_flag(self,hwnd,key):
+        import uiautomation as auto
+        with auto.UIAutomationInitializerInThread():
+            node=self._elements_for(hwnd).get(key)
+            return bool(node.IsPassword) if node is not None else None
     def input_is_empty(self,hwnd,target=None):
         import uiautomation as auto
         with auto.UIAutomationInitializerInThread():
@@ -1118,8 +1145,9 @@ class Desktop:
                 self._checked_focus(auto,hwnd,expected=identity)
             def send_unicode(unit):
                 events=(Input*2)(Input(kind=1,keyboard=Keyboard(scan=unit,flags=4)),Input(kind=1,keyboard=Keyboard(scan=unit,flags=6)))
+                self._input_dispatch('type',hwnd)
                 if windows.user.SendInput(2,events,c.sizeof(Input))!=2: raise RuntimeError()
-            try: _type_with_readback(node,lambda:verified_literal(node,text,check,send_unicode,replace=replace,emit=getattr(self,'verify_emit',None)))
+            try: _type_with_readback(node,lambda:verified_literal(node,text,check,send_unicode,replace=replace,emit=getattr(self,'verify_emit',None),dispatch=lambda:self._input_dispatch('type',hwnd)))
             except Exception:
                 self._verified_input=None
                 raise
@@ -1139,9 +1167,11 @@ class Desktop:
             establish=keys in ('ctrl+l','escape','alt+f4','win+r')
             if not establish and expected is None and target is None: raise DesktopError('focus_target')
             if keys in ('enter','tab','ctrl+v') and getattr(self,'_last_input_verified',None) is False: raise DesktopError('input_unverified')
-            self._checked_focus(auto,hwnd,target=None if establish else target,expected=None if establish else expected,**({'allow_unbound':True} if keys in ('ctrl+l','escape') else {}))
+            node,identity=self._checked_focus(auto,hwnd,target=None if establish else target,expected=None if establish else expected,**({'allow_unbound':True} if keys in ('ctrl+l','escape') else {}))
             cancel=getattr(self,'cancel_event',None)
             if cancel is not None and cancel.is_set(): raise RuntimeError()
+            if keys=='enter': self._test_address_readback(hwnd,node)
+            self._input_dispatch('keys',hwnd)
             auto.SendKeys(allowed[keys])
             if keys=='ctrl+l':
                 deadline=time.monotonic()+.5
@@ -1170,8 +1200,62 @@ class Tools:
         self.transport_ledger=deque(maxlen=128); self.transport_emit=None
         self._transport_lock=threading.Lock(); self.transport_complete=True
         self._transport_issues={}; self._transport_lost_until=None
+        self.input_ledger=deque(maxlen=128); self.input_emit=None; self._input_lock=threading.Lock(); self._input_local=threading.local(); self._input_lost_until=None
+        native=getattr(self.desktop,'_inner',self.desktop)
+        self._input_instrumented=isinstance(native,Desktop)
+        self.fixture_url_allowlist=()
+        if self._input_instrumented:
+            native.input_dispatch_emit=self._record_input_dispatch
+            native.address_readback_emit=self._record_address_readback
         self.verify_click=verify_click
         self.policy=policy; self.vision=vision; self.model=model; self.vision_targets={}
+        self.settings=None; self._resolved_vision_key=None; self._resolved_vision=None; self._vision_resolve_lock=threading.Lock()
+    def _resolve_vision(self):
+        from . import models
+        settings=self.settings if self.settings is not None else getattr(self.model,'settings',None)
+        # Legacy injected desktop/model doubles have no settings registry.
+        if settings is None and not isinstance(self.model,models.Model): return self.model
+        settings=settings or {}
+        key=(id(self.model),json.dumps(settings,sort_keys=True,default=str),repr(self.policy),id(getattr(self,'secret_getter',None)),id(getattr(self,'pool',None)))
+        with self._vision_resolve_lock:
+            if key!=self._resolved_vision_key:
+                self._resolved_vision=models.resolve_vision_model(settings,chat_model=self.model,policy=self.policy,secret_getter=getattr(self,'secret_getter',None),pool=getattr(self,'pool',None))
+                self._resolved_vision_key=key
+            resolved=self._resolved_vision
+            if resolved is not None: resolved.session_id=getattr(self.model,'session_id',getattr(self,'session_id',None))
+            return resolved
+    def _vision_configured(self):
+        return self.model is not None or bool(self.settings and self.settings.get('vision_model') not in (None,'auto'))
+    def set_input_context(self,tool_call_id):
+        self._input_local.tool_call_id=tool_call_id
+    def _record_address_readback(self,hwnd,epoch_ms,value):
+        import os
+        from urllib.parse import urlsplit
+        if os.environ.get('DOKKAEBI_LOCAL_TEST_READBACK')!='1': return
+        allowed=set()
+        for url in list(self.fixture_url_allowlist)[:64]:
+            if not isinstance(url,str) or len(url)>2048: continue
+            try:
+                parsed=urlsplit(url)
+                if parsed.scheme=='http' and parsed.hostname=='127.0.0.1' and not parsed.username and not parsed.password: allowed.add(url)
+            except ValueError: continue
+        match=isinstance(value,str) and value in allowed
+        if self.input_emit: self.input_emit('address_readback',{'hwnd':int(hwnd),'epoch_ms':epoch_ms,'value':value if match else None,'match':match})
+    def _record_input_dispatch(self,row):
+        safe={key:row[key] for key in ('epoch_ms','hwnd','foreground_hwnd','kind')}
+        safe['tool_call_id']=getattr(self._input_local,'tool_call_id',None)
+        with self._input_lock:
+            if len(self.input_ledger)==self.input_ledger.maxlen:
+                lost=self.input_ledger[0]['epoch_ms']; self._input_lost_until=max(self._input_lost_until or lost,lost)
+            self.input_ledger.append(safe)
+        if self.input_emit: self.input_emit('input_dispatch',dict(safe))
+    def input_dispatch_snapshot(self,since_epoch_ms=None):
+        import math
+        if since_epoch_ms is not None and (isinstance(since_epoch_ms,bool) or not isinstance(since_epoch_ms,(int,float)) or not math.isfinite(since_epoch_ms) or since_epoch_ms<0): raise ValueError('Invalid input interval')
+        with self._input_lock:
+            reasons=[] if self._input_instrumented else ['uninstrumented_backend']
+            if self._input_lost_until is not None and (since_epoch_ms is None or since_epoch_ms<=self._input_lost_until): reasons.append('coverage_truncated')
+            return {'records':[dict(r) for r in self.input_ledger if since_epoch_ms is None or r['epoch_ms']>=since_epoch_ms],'complete':not reasons,'reasons':reasons,'scope':'lifetime' if since_epoch_ms is None else 'since','since_epoch_ms':since_epoch_ms}
     def configured_model_id(self):
         from . import models
         model=self.model
@@ -1184,12 +1268,12 @@ class Tools:
             if url.scheme in ('http','https') and url.hostname and not url.username and not url.password and isinstance(value,str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}',value): return value
         return None
     def _transport_config(self):
-        endpoint=getattr(self.model,'endpoint',None)
+        model=self._resolve_vision(); endpoint=getattr(model,'endpoint',None)
         if endpoint is not None: base,name=endpoint.base,endpoint.model
         else:
             from . import models
-            try: base,_,name=models.config_for(self.model.id,self.policy,settings=getattr(self.model,'settings',None),secret_getter=getattr(self.model,'secret_getter',None))
-            except Exception: base,name='',getattr(self.model,'id','')
+            try: base,_,name=models.config_for(model.id,self.policy,settings=getattr(model,'settings',None),secret_getter=getattr(model,'secret_getter',None))
+            except Exception: base,name='',getattr(model,'id','')
         provider='qwen' if 'qwen' in str(name).lower() else 'google' if 'gemini' in str(name).lower() else 'anthropic' if 'claude' in str(name).lower() else 'openai' if re.search(r'gpt|^o[134]',str(name).lower()) else 'unknown'
         return base,provider
     def _transport_sink(self):
@@ -1234,7 +1318,9 @@ class Tools:
             if self._transport_lost_until is not None and (since_epoch_ms is None or since_epoch_ms<=self._transport_lost_until): reasons.add('coverage_truncated')
             return {'records':rows,'complete':not reasons,'reasons':sorted(reasons),'scope':'lifetime' if since_epoch_ms is None else 'since','since_epoch_ms':since_epoch_ms}
     def _ensure_vision(self):
-        try: check_vision_policy(self.model,self.policy)
+        model=self._resolve_vision()
+        if model is None: raise RuntimeError('Vision model unavailable')
+        try: check_vision_policy(model,self.policy)
         except (CloudVisionDenied,PermissionError):
             from .vision import transport_record
             base,provider=self._transport_config()
@@ -1242,26 +1328,29 @@ class Tools:
             raise
     def _vision_model(self,cancel=None):
         self._ensure_vision()
-        selected_model=self.model
+        selected_model=self._resolve_vision()
+        selected_window=getattr(self,'_capture_bound_hwnd',None)
         inner=_supported(self._vision_adapter,cancel=cancel)
         def guarded(messages):
-            if (cancel is not None and cancel.is_set()) or self.model is not selected_model: raise RuntimeError()
+            if cancel is not None and cancel.is_set(): raise RuntimeError()
+            if getattr(self,'_capture_bound_hwnd',None)!=selected_window: raise DesktopError('window_bound',reason_code='window_bound_mismatch')
             self._ensure_vision()  # Last check immediately before handing image messages to the adapter.
+            if self._resolve_vision() is not selected_model: raise RuntimeError()
             token=self._transport_unknown('uninstrumented_adapter') if not getattr(inner,'transport_instrumented',False) else None
             try: result=inner(messages)
             finally:
                 if token is not None: self._transport_finished(token)
             if cancel is not None and cancel.is_set(): raise RuntimeError()
             return result
-        configured=getattr(getattr(self.model,'endpoint',None),'model',None) or getattr(self.model,'model',None) or getattr(self.model,'id','qwen3')
+        configured=getattr(getattr(selected_model,'endpoint',None),'model',None) or getattr(selected_model,'model',None) or getattr(selected_model,'id','qwen3')
         from . import models
-        if isinstance(self.model,models.Model):
-            try: configured=models.config_for(self.model.id,self.policy,settings=getattr(self.model,'settings',None),secret_getter=getattr(self.model,'secret_getter',None))[2]
+        if isinstance(selected_model,models.Model):
+            try: configured=models.config_for(selected_model.id,self.policy,settings=getattr(selected_model,'settings',None),secret_getter=getattr(selected_model,'secret_getter',None))[2]
             except Exception: pass
         guarded.model=getattr(inner,'model',configured); guarded.model_id=guarded.model
         return guarded
     def _vision_adapter(self,cancel=None):
-        endpoint=getattr(self.model,'endpoint',None)
+        selected_model=self._resolve_vision(); endpoint=getattr(selected_model,'endpoint',None)
         if endpoint is not None:
             if self.policy is not None:
                 from urllib.parse import urlsplit
@@ -1272,9 +1361,9 @@ class Tools:
             adapter=OpenAICompatVision(endpoint.base,endpoint.model,endpoint.key,emit=self._transport_sink())
             adapter.transport_instrumented=True
             return adapter
-        if hasattr(self.model,'vision'):
+        if hasattr(selected_model,'vision'):
             import inspect
-            model=self.model; sink=self._transport_sink()
+            model=selected_model; sink=self._transport_sink()
             def invoke(messages):
                 observed=[]; token=self._transport_unknown('model_callback_missing')
                 def emit(kind,row):
@@ -1285,15 +1374,17 @@ class Tools:
                     self._transport_finished(token,observed=bool(observed))
             invoke.transport_instrumented='emit' in inspect.signature(model.vision).parameters
             return invoke
-        return self.model
+        return selected_model
     def _hide_overlay(self):
         if self.overlay:
             self.overlay.hide()
             if self.overlay.flush() is False: raise RuntimeError()
     def _capture(self,hwnd,**kwargs):
+        self._check_bound(hwnd)
         self._hide_overlay()
         return _supported(self.vision.capture,hwnd,**kwargs)
     def _frame(self,cache,hwnd,roi,maximum,model_id):
+        self._check_bound(hwnd)
         if cache is not None:
             try: return cache.get()
             except Exception: pass
@@ -1355,7 +1446,7 @@ class Tools:
             l,t,r,b=target.rect; return (l-96,t-96,r+96,b+96)
         return None
     def warm(self,context):
-        if self.vision is None or not hasattr(self.vision,'FrameCache') or self.model is None: return None
+        if self.vision is None or not hasattr(self.vision,'FrameCache') or not self._vision_configured(): return None
         self._ensure_vision()
         window=context.get('window') or {}; hwnd=window.get('hwnd')
         if not hwnd: return None
@@ -1454,7 +1545,7 @@ class Tools:
                 diagnostics['vision']='error'; diagnostics['vision_error']=type(exc).__name__; diagnostics['vision_message']=self._search_error_message(exc)
                 results.put(('vision',[],exc))
         threading.Thread(target=uia,daemon=True,name='hud-uia-find').start()
-        use_vision=self.vision is not None and self.model is not None
+        use_vision=self.vision is not None and self._vision_configured()
         if not use_vision: diagnostics['vision']='unavailable'
         if use_vision: threading.Thread(target=visual,daemon=True,name='hud-vision-find').start()
         uia_done=False; vision_done=not use_vision; visual_result=[]; visual_error=None
@@ -1493,7 +1584,12 @@ class Tools:
         except (AttributeError,RuntimeError,OSError): foreground=None
         if any(w['hwnd']==foreground for w in rows): self._last_non_hud_foreground=foreground
         return rows
+    def _check_bound(self,hwnd,context=None):
+        bound=(context or {}).get('_bound_hwnd',getattr(self,'_capture_bound_hwnd',None))
+        if bound is not None and hwnd!=bound: raise DesktopError('window_bound',reason_code='window_bound_mismatch')
     def _resolve_window(self,query,context):
+        def checked(row):
+            self._check_bound(row['hwnd'],context); return row
         query=_window_text(query)
         all_rows=self._windows()
         rows=[w for w in all_rows if query and query in _window_text(w['title']+' '+w.get('app','')+' '+canonical_app(w.get('app','')))]
@@ -1501,12 +1597,12 @@ class Tools:
             allowed={canonical_app(x) for x in self.policy.allowed_apps} if self.policy else app_names(getattr(self.desktop,'system',None))
             controllable=[w for w in all_rows if canonical_app(w.get('app','')) in allowed]
             current=next((w for w in controllable if w['hwnd']==(context.get('window') or {}).get('hwnd')),None)
-            if current is not None: return current
-            if len(controllable)==1: return controllable[0]
-        if len(rows)==1: return rows[0]
+            if current is not None: return checked(current)
+            if len(controllable)==1: return checked(controllable[0])
+        if len(rows)==1: return checked(rows[0])
         current=(context.get('window') or {}).get('hwnd')
         chosen=[w for w in rows if w['hwnd']==current]
-        if len(chosen)==1: return chosen[0]
+        if len(chosen)==1: return checked(chosen[0])
         import difflib
         try: foreground=self.desktop.foreground_hwnd()
         except (AttributeError,RuntimeError,OSError): foreground=None
@@ -1539,6 +1635,7 @@ class Tools:
     def preflight(self,name,args,context):
         """Validate known prerequisites without focusing, clicking, or typing."""
         try:
+            if name not in ('open_app','list_windows') and (context.get('window') or {}).get('hwnd') is not None: self._check_bound(context['window']['hwnd'],context)
             if context.get('ambiguous') and name in ('click','type_text','select_option'): raise DesktopError('ambiguous')
             if name not in PARAMS or not isinstance(args,dict) or set(args)-set(PARAMS[name]) or any(not isinstance(v,str) and not (name=='wait_for' and k=='timeout_s' and type(v) in (int,float)) for k,v in args.items()): raise ValueError()
             if name=='focus_window' or args.get('window'):
@@ -1581,7 +1678,17 @@ class Tools:
             try: automation_id=self.desktop.automation_id_for(hwnd,key)
             except Exception: pass
         if isinstance(automation_id,str): automation_id=self.mask_args('find',{'query':automation_id},context)['query']
-        return {'id':key,'label':label,'role':target.role,'rect':list(target.rect),'hwnd':hwnd,'source':self.target_source(args,context),'automation_id':automation_id,'is_address':is_address_label(target.label),**({'found_at_epoch_ms':self._found_times[key]} if key in self._found_times else {})}
+        known={}; app=(context.get('window') or {}).get('app')
+        role=getattr(target,'role',None); rect=getattr(target,'rect',None)
+        if isinstance(role,str): known['role']=role
+        if isinstance(rect,(tuple,list)) and len(rect)==4: known['rect']=list(rect)
+        if isinstance(app,str) and app: known['app']=canonical_app(app)
+        password=getattr(target,'is_password',None)
+        if password is None and self.target_source(args,context)=='uia' and hasattr(self.desktop,'target_password_flag'):
+            try: password=self.desktop.target_password_flag(hwnd,key)
+            except Exception: pass
+        if isinstance(password,bool): known['is_password']=password
+        return {'id':key,'label':label,'hwnd':hwnd,'source':self.target_source(args,context),'automation_id':automation_id,'is_address':is_address_label(target.label),**known,**({'found_at_epoch_ms':self._found_times[key]} if key in self._found_times else {})}
     def _window_error_data(self,exc):
         rows=exc.values.get('window_candidates',[])
         return {'candidates':[w['title'] for w in rows],'window_candidates':rows,'foreground_candidate':exc.values.get('foreground_candidate'),'suggested':exc.values.get('suggested'),'next_action':'Retry once with an exact candidate title only when it matches the requested task; otherwise ask the user. Do not silently switch windows.'}
@@ -1691,6 +1798,7 @@ class Tools:
         return self._verify_event('final',changed,started)
     def run(self,name,args,context):
         try:
+            if name not in ('open_app','list_windows') and (context.get('window') or {}).get('hwnd') is not None: self._check_bound(context['window']['hwnd'],context)
             # Pure capability validation precedes verification; never execute an
             # action just to discover whether the backend supports it.
             if name=='press_keys' and isinstance(args,dict) and isinstance(args.get('keys'),str):
@@ -1702,6 +1810,8 @@ class Tools:
             say=msg('server.error.platform',self.lang,say=exc.say)
             if exc.say not in say: say+=' '+exc.say
             return {'ok':False,'say':say,'key':'server.error.platform','data':None}
+        except DesktopError as exc:
+            return {'ok':False,'say':msg('server.error.'+exc.code,self.lang,**exc.values),'key':'server.error.'+exc.code,'reason_code':exc.values.get('reason_code'),'data':None}
         except ValueError:
             return {'ok':False,'say':msg('server.error.invalid',self.lang),'key':'server.error.invalid','data':None}
     def _verified_run(self,name,args,context):
@@ -1884,7 +1994,7 @@ class Tools:
                     return {'ok':True,'say':say,'data':data}
                 if name in ('click','type_text','press_keys'): self._focus_for_input(window,allow_unbound=name=='click' or name=='press_keys' and args['keys'].lower() in ('ctrl+l','escape'))
                 if name=='look':
-                    if self.vision is None or self.model is None: raise RuntimeError()
+                    if self.vision is None or not self._vision_configured(): raise RuntimeError()
                     self._ensure_vision()
                     # A description covers the whole window unless the user selected a region.
                     look_context=dict(context,target_id=None,target=None)
@@ -1961,7 +2071,9 @@ class Tools:
                         context['_selection']={'hwnd':hwnd,'target_id':context.get('target_id'),'empty':empty is True}
                     if 'target' in inspect.signature(d.press_keys).parameters: d.press_keys(hwnd,args['keys'],target=expected)
                     else: d.press_keys(hwnd,args['keys'])
-                    if keys=='ctrl+v': context['_paste_target']=[hwnd,context.get('target_id')]
+                    if keys=='ctrl+v':
+                        context['_paste_target']=[hwnd,context.get('target_id')]
+                        context['_agent_input_windows']=list(dict.fromkeys([*context.get('_agent_input_windows',[]),hwnd]))
                     if args['keys'].lower().replace(' ','') in ('ctrl+l','win+r'):
                         context['_address_focused']=True; context['target']=None; context['target_id']=None
                     if args['keys'].lower()=='ctrl+l': context['_input_unverified']=False
@@ -1982,6 +2094,7 @@ class Tools:
                         else: d.type_text(hwnd,args['text'],target)
                         context['_typed_this_turn']=True; context['_input_unverified']=False
                         context['_typed_target']=[hwnd,context.get('target_id')]
+                        context['_agent_input_windows']=list(dict.fromkeys([*context.get('_agent_input_windows',[]),hwnd]))
                         context.pop('_selection',None)
                     else:
                         if target is None: raise ValueError()
@@ -2008,7 +2121,7 @@ class Tools:
                                 say=msg('server.tool.done',self.lang,label=msg('server.tool.click',self.lang))
                             context['target_id']=target.key
                             context['target']={'name':target.label,'role':target.role,'source':self.target_source({'target_id':target.key},context)}
-                            if self.verify_click and self.vision is not None and self.model is not None:
+                            if self.verify_click and self.vision is not None and self._vision_configured():
                                 try:
                                     self._hide_overlay()
                                     verified,reason=_supported(self.vision.verify,hwnd,target.label+' 클릭 결과',self._vision_model(self.cancel_event),roi=self._roi(context),cancel=self.cancel_event)

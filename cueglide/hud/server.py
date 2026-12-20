@@ -306,6 +306,13 @@ class HUDServer(ThreadingHTTPServer):
             self.model_ready.set()
 
     def apply_settings(self, settings, mode=False):
+        model=getattr(self.agent,'model',None)
+        if model is not None and hasattr(model,'settings'):model.settings=dict(settings)
+        tools=getattr(self.agent,'tools',None)
+        if tools is not None:
+            tools.settings=dict(settings)
+            tools.secret_getter=self.secrets_store.get
+            tools.pool=self.pool if getattr(self.policy,'account_pool_enabled',None) is not False else None
         if mode:
             self.agent.mode = settings['defaultMode']
         setter = getattr(self.agent, 'set_name', None)
@@ -510,13 +517,20 @@ class HUDServer(ThreadingHTTPServer):
 
     def settings(self, update=None, *, for_models=False):
         if for_models and update is not None: raise ValueError('read-only model settings')
+        if update is not None and 'vision_model' in update:
+            chosen=update['vision_model']
+            if not isinstance(chosen,str) or not chosen:raise ValueError('invalid vision model')
+            if chosen!='auto':
+                from .models import supports_vision
+                preview=self.settings(for_models=True)|update
+                if not supports_vision(chosen,settings=preview,policy=self.policy):raise ValueError('invalid vision model')
         with self.lock:
             result = {'lang': 'ko', 'autoVoiceSend': True, 'assistantName': '도깨비',
                       'defaultMode': 'auto', 'council': False, 'voice': True, 'depth': 'balanced',
                       'subscriptions': {'claude': False, 'codex': False},
                       'tourDone': False, 'tourVersion': 0, 'maxSteps': None, 'contextBudget': 65536,
                       'endpoints': [], 'miniMode': 'full', 'miniBounds': {}, 'miniTopmost': True,
-                      'sessionModelSummary': True}
+                      'sessionModelSummary': True,'vision_model':'auto'}
             def subscriptions(value):
                 if (not isinstance(value, dict) or set(value) - {'claude', 'codex'}
                         or any(type(flag) is not bool for flag in value.values())):
@@ -555,6 +569,7 @@ class HUDServer(ThreadingHTTPServer):
             if result['miniMode'] not in ('full', 'mini') or type(result['miniTopmost']) is not bool:
                 raise ValueError()
             if type(result['sessionModelSummary']) is not bool: raise ValueError()
+            if not isinstance(result['vision_model'],str) or not result['vision_model']:raise ValueError()
             if getattr(self.policy,'session_model_summary',None) is False: result['sessionModelSummary']=False
             bounds = result['miniBounds']
             if not isinstance(bounds, dict) or len(bounds) > 32: raise ValueError()
@@ -857,8 +872,12 @@ class HUDServer(ThreadingHTTPServer):
         # Agent.chat(text) owns an internal ID; expose the HTTP request ID
         # consistently on events emitted by this request's worker thread.
         turn = getattr(self.turn_context, 'turn', None)
-        if turn is not None and 'turn' in data:
+        if turn is not None and ('turn' in data or event in ('approval', 'approval_end')):
+            # Approval prompts run on the request worker thread but carry no turn.
             data = dict(data, turn=turn)
+        # Emit time on the server clock. A separate key: several payloads
+        # already use epoch_ms for when their own record happened.
+        data = dict(data, emitted_epoch_ms=time.time() * 1000)
         packet = ('event: %s\ndata: %s\n\n' % (event, json.dumps(data, ensure_ascii=False))).encode()
         with self.lock:
             for client in tuple(self.clients):
@@ -1038,7 +1057,7 @@ class Handler(BaseHTTPRequestHandler):
                 if any(not isinstance(row,dict) for row in records):raise ValueError()
                 return self.reply(200, {'enabled': True, 'records': records[-1000:], 'text': ''.join(chunks)})
             except (OSError,ValueError):return self.reply(503, {'ok': False})
-        if path == '/api/vision-transport':
+        if path in ('/api/vision-transport','/api/input-dispatch'):
             query=parse_qs(urlsplit(self.path).query,keep_blank_values=True)
             since=query.get('since_epoch_ms')
             if since is not None:
@@ -1047,7 +1066,8 @@ class Handler(BaseHTTPRequestHandler):
                     since=float(since[0])
                     if not math.isfinite(since) or since<0:raise ValueError()
                 except (ValueError,TypeError):return self.reply(400, {'ok':False})
-            snapshot=getattr(getattr(self.server.agent,'tools',None),'vision_transport_snapshot',None)
+            method='vision_transport_snapshot' if path=='/api/vision-transport' else 'input_dispatch_snapshot'
+            snapshot=getattr(getattr(self.server.agent,'tools',None),method,None)
             if not callable(snapshot):return self.reply(200, {'complete': False, 'records': None})
             if since is not None:
                 if 'since_epoch_ms' not in inspect.signature(snapshot).parameters:
@@ -1098,6 +1118,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(404, {'ok': False})
         self.reply(200, file.read_bytes(), TYPES.get(file.suffix, 'application/octet-stream'))
 
+    def do_PUT(self):
+        if urlsplit(self.path).path!='/api/settings':return self.reply(405,{'ok':False})
+        return self.do_POST()
+
     def do_POST(self):
         if not self.authorized():
             # Closing a socket with unread request bytes can reset it on Windows,
@@ -1123,6 +1147,32 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(400, {'ok': False})
         path = urlsplit(self.path).path
         agent = self.server.agent
+        if path=='/api/test/fixtures':
+            if os.environ.get('DOKKAEBI_LOCAL_TEST_READBACK')!='1':return self.reply(404,{'ok':False})
+            urls=data.get('urls')
+            if not isinstance(urls,list) or len(urls)>64:return self.reply(400,{'ok':False})
+            for value in urls:
+                if not isinstance(value,str) or len(value)>2048:return self.reply(400,{'ok':False})
+                parsed=urlsplit(value)
+                if parsed.scheme!='http' or parsed.hostname!='127.0.0.1' or parsed.username or parsed.password:
+                    return self.reply(400,{'ok':False})
+            tools=getattr(agent,'tools',None)
+            if tools is None:return self.reply(501,{'ok':False})
+            tools.fixture_url_allowlist=tuple(urls)
+            return self.reply(200,{'ok':True})
+        if path=='/api/test/clock':
+            if os.environ.get('DOKKAEBI_LOCAL_TEST_CLOCK')!='1':return self.reply(404,{'ok':False})
+            advance=data.get('advance_s')
+            if type(advance) not in (int,float) or not math.isfinite(advance) or not 0<=advance<=3600:
+                return self.reply(400,{'ok':False})
+            with self.server.lock:
+                if self.server.busy or self.server.region_active:return self.reply(409,{'ok':False})
+                setter=getattr(agent,'set_test_clock',None)
+                if not callable(setter):return self.reply(501,{'ok':False})
+                offset=getattr(self.server,'test_clock_offset',0)+advance
+                setter(lambda:time.monotonic()+offset)
+                self.server.test_clock_offset=offset
+            return self.reply(200,{'ok':True,'advance_s':advance,'offset_s':offset,'epoch_ms':time.time()*1000})
         if path == '/api/accounts' or path.startswith('/api/accounts/'):
             return self.account_request(path,data)
         if path == '/api/window':

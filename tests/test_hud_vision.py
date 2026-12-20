@@ -369,3 +369,133 @@ class RoiBoxGeometryTests(unittest.TestCase):
         with patch.object(v,'_window_bounds',side_effect=v.WindowCaptureUnavailable('unavailable')):
             self.assertEqual(v.locate('button',1,model,roi=(100,100,300,200)).reason,'vision_window_unavailable')
         model.assert_not_called()
+
+class KoreanRoleVariantTests(unittest.TestCase):
+    def test_terminal_role_variants_preserve_negative_labels(self):
+        for query in ('도형','도형 버튼','도형버튼','도형 버튼!'):
+            for observed in ('도형','도형 버튼','도형버튼','도형 버튼!'):
+                self.assertTrue(v._label_agrees(query,observed))
+        for query,observed in [('다음버튼','불러오기'),('저장','저장취소 버튼'),('도형','그림 버튼')]:
+            self.assertFalse(v._label_agrees(query,observed))
+        with patch.object(v,'capture',return_value=(b'png',(0,0,1280,900))):
+            self.assertEqual(len(v.locate('도형',1,lambda m:'{"control_box":[100,100,200,200],"visible_text":"도형버튼","absent":false}')),1)
+
+class LocalRawDiagnosticTests(unittest.TestCase):
+    def test_disabled_by_default_and_sanitized_when_enabled(self):
+        import tempfile,os,json
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as directory,patch.object(v.Path,'cwd',return_value=Path(directory)):
+            with patch.dict(os.environ,{},clear=True):
+                v._record_local_raw('not saved')
+                self.assertFalse((Path(directory)/'.lab').exists())
+            with patch.dict(os.environ,{'DOKKAEBI_LOCAL_TEST_VISION_RAW':'1'}):
+                v._record_local_raw('{"control_box":[1,2,3,4],"visible_text":"shape button","contact":"person@example.invalid","url":"https://example.invalid/private","auth":"Bearer secret-value","image":"data:image/png;base64,abcdef"}')
+            content=(Path(directory)/'.lab'/v.RAW_LOG_NAME).read_text(encoding='utf-8')
+            row=json.loads(content)
+            self.assertIn('control_box',row['text']);self.assertIn('shape button',row['text'])
+            for secret in ('person@','example.invalid','secret-value','abcdef','data:image'):
+                self.assertNotIn(secret,content)
+            self.assertEqual(set(row),{'epoch_ms','stage','query','text','truncated'})
+
+    def test_unknown_transport_formats_still_require_visible_label(self):
+        with patch.object(v,'capture',return_value=(b'png',(0,0,1000,1000))):
+            for answer in ('[10,20,30,40]','{"control_box":[10,20,30,40]}','{"control_box":[10,20,30,40],"visible_text":"Load"}'):
+                self.assertEqual(v.locate('Next',1,lambda m:answer),[])
+            self.assertEqual(len(v.locate('Shape',1,lambda m:'```json\n{"control_box":[10,20,30,40],"visible_text":"Shape button"}\n```')),1)
+
+
+class ProductionRouteGroundingTests(unittest.TestCase):
+    """Tools -> resolve_vision_model -> Model.vision -> locate parser; only HTTP and pixels are fake."""
+    BOX='[99,194,256,272]'
+    SHAPES={
+        'json_object':'{"control_box":[99,194,256,272],"visible_text":"그림 버튼","absent":false}',
+        'fenced_json':'```json\n{"control_box":[99,194,256,272],"visible_text":"그림 버튼","absent":false}\n```',
+        'text_wrapped':'요청한 버튼입니다: {"control_box":[99,194,256,272],"visible_text":"그림 버튼","absent":false} 확인하세요.',
+        'unicode_escaped':'{"control_box":[99,194,256,272],"visible_text":"\\uadf8\\ub9bc \\ubc84\\ud2bc","absent":false}',
+        'think_prefixed':'<think>제목 아래 파란 버튼</think>{"control_box":[99,194,256,272],"visible_text":"그림 버튼","absent":false}',
+        'double_encoded':'"{\\"control_box\\":[99,194,256,272],\\"visible_text\\":\\"그림 버튼\\",\\"absent\\":false}"',
+        'qwen_bbox_label':'[{"bbox_2d":[99,194,256,272],"label":"그림 버튼"}]',
+    }
+
+    def route(self,answers,model_name='qwen3-vl-test'):
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        from cueglide.hud import models
+        from cueglide.hud.policy import Policy
+        from cueglide.hud.tools import Tools
+        home=tempfile.TemporaryDirectory();self.addCleanup(home.cleanup)
+        for name,value in (('_home',lambda:Path(home.name)),('_catalog_cache',{}),('_catalog_credentials',{})):
+            p=patch.object(models,name,value);p.start();self.addCleanup(p.stop)
+        sent=[]
+        def request(url,key,payload=None,timeout=3,policy=None):
+            sent.append(payload)
+            return {'choices':[{'message':{'content':answers.pop(0) if answers else '{"control_box":[],"visible_text":"","absent":true}'}}]}
+        p=patch.object(models,'_request',request);p.start();self.addCleanup(p.stop)
+        host='vision.example.invalid'
+        policy=Policy(allowed_model_hosts=(host,),trusted_vision_hosts=(host,))
+        settings={'endpoints':[{'id':'cp','name':'cp','kind':'openai','base_url':f'https://{host}/v1','model':model_name,'vision':True,'enabled':True}],'vision_model':'auto','subscriptions':{'claude':False,'codex':False}}
+        model=models.get('cp',policy=policy,settings=settings,secret_getter=lambda _id:'')
+        frame=(v._png(bytes([240,240,240,255])*(64*45),64,45,maximum=None),(0,0,1280,900))
+        window={'hwnd':1,'title':'Fixture canvas','app':'chrome'}
+        desktop=SimpleNamespace(list_windows=lambda:[window],snapshot=lambda hwnd:[],document_state=lambda hwnd:{'hwnd':hwnd,'title':window['title']})
+        tools=Tools(desktop=desktop,policy=policy,model=model,vision=SimpleNamespace(capture=lambda *a,**kw:frame,locate=v.locate,revalidate=v.revalidate))
+        tools.settings=settings;tools.secret_getter=lambda _id:''
+        self.addCleanup(tools.close)
+        cap=patch.object(v,'capture',return_value=frame);cap.start();self.addCleanup(cap.stop)
+        def find(query): return tools.run('find',{'query':query},{'window':dict(window)})
+        return find,sent
+
+    def test_production_find_requests_schema_and_parses_realistic_shapes(self):
+        import os
+        for shape,answer in self.SHAPES.items():
+            with self.subTest(shape=shape),patch.dict(os.environ,{},clear=False):
+                os.environ.pop('DOKKAEBI_LOCAL_TEST_VISION_RAW',None)
+                find,sent=self.route([answer])
+                result=find('그림')
+                self.assertTrue(result.get('ok'),result)
+                self.assertEqual(len(sent),1)
+                payload=sent[0]
+                self.assertEqual(payload['messages'][0]['content'],v.GROUNDING_SYSTEM)
+                self.assertEqual(payload['response_format'],{'type':'json_schema','json_schema':{'name':'box','strict':True,'schema':v.GROUNDING_SCHEMA}})
+                self.assertEqual(payload['max_tokens'],128)
+                self.assertEqual(payload['temperature'],0)
+                self.assertIs(payload['chat_template_kwargs']['enable_thinking'],False)
+                rect=result['data'][0]['rect'] if isinstance(result['data'][0],dict) else result['data'][0].rect
+                self.assertEqual(list(rect),[127,175,328,245])
+
+    def test_production_absent_and_wrong_label_are_not_found_without_retry(self):
+        for answer in ('{"control_box":[],"visible_text":"","absent":true}',
+                       '```json\n{"control_box":[],"visible_text":"","absent":true}\n```',
+                       '{"control_box":[99,194,256,272],"visible_text":"불러오기","absent":false}',
+                       '{"control_box":[99,194,256,272],"visible_text":"","absent":false}',
+                       ''):
+            with self.subTest(answer=answer):
+                find,sent=self.route([answer])
+                result=find('다음 버튼')
+                self.assertFalse(result.get('ok'),result)
+                self.assertEqual(len(sent),1)
+
+    def test_raw_capture_off_by_default_on_production_route(self):
+        import tempfile,os
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as directory,patch.object(v.Path,'cwd',return_value=Path(directory)):
+            os.environ.pop('DOKKAEBI_LOCAL_TEST_VISION_RAW',None)
+            find,_=self.route([self.SHAPES['json_object']])
+            self.assertTrue(find('그림').get('ok'))
+            self.assertFalse((Path(directory)/'.lab').exists())
+
+    def test_raw_capture_records_query_response_and_outcome_when_enabled(self):
+        import tempfile,os,json
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as directory,patch.object(v.Path,'cwd',return_value=Path(directory)),patch.dict(os.environ,{'DOKKAEBI_LOCAL_TEST_VISION_RAW':'1'}):
+            find,_=self.route(['{"control_box":[99,194,256,272],"visible_text":"불러오기","absent":false}'])
+            self.assertFalse(find('그림').get('ok'))
+            content=(Path(directory)/'.lab'/v.RAW_LOG_NAME).read_text(encoding='utf-8')
+        rows=[json.loads(line) for line in content.splitlines()]
+        self.assertEqual([r['stage'] for r in rows],['model_response','locate_outcome'])
+        self.assertEqual(rows[0]['query'],'그림');self.assertIn('불러오기',rows[0]['text']);self.assertIs(rows[0]['grounding'],True)
+        self.assertEqual((rows[1]['parsed_rows'],rows[1]['label_matches'],rows[1]['reason']),(1,0,'vision_label_absent'))
+        for forbidden in ('base64','data:image','example.invalid','Bearer'):
+            self.assertNotIn(forbidden,content)
+        self.assertTrue(all(type(r['epoch_ms']) is int for r in rows))

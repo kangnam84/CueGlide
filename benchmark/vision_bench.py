@@ -35,6 +35,28 @@ def endpoint_config(path, name=None, key_env='CUEGLIDE_API_KEY', secrets_dir=Non
     return base,model,key
 
 
+
+def product_endpoint(path, name=None, key_env='CUEGLIDE_API_KEY'):
+    """Registered-endpoint row exactly as the HUD stores it, minus any inline key.
+
+    The key comes only from the environment; inline keys are dropped and never
+    copied, printed or persisted. Returns ((base, model, key), endpoint_row).
+    """
+    if not path: raise ValueError('--endpoints <json> is required for the product route')
+    from benchmark.hud_live import load_endpoints
+    from cueglide.hud import models
+    rows=[row for row in load_endpoints(path) if name is None or row['name']==name]
+    if len(rows)!=1: raise ValueError('select exactly one endpoint with --endpoint-name')
+    row={k:value for k,value in rows[0].items() if k!='api_key'}
+    key=os.environ.get(key_env,'') if key_env else ''
+    if not key and 'api_key' in rows[0]: raise ValueError(f'set {key_env}; inline api_key is never read by the bench')
+    row.setdefault('id','bench-'+''.join(c for c in row['name'].lower() if c.isalnum())[:24] or 'bench-endpoint')
+    row.setdefault('kind','openai');row.setdefault('vision',True);row.setdefault('enabled',True)
+    row=models.normalize_endpoint(row)
+    try: base,_,model=models._config(row['id'],settings={'endpoints':[row]},secret_getter=lambda _id:key)
+    except Exception: raise ValueError('invalid endpoint configuration or unavailable credentials') from None
+    return (base,model,key),row
+
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument('--hwnd',type=int)
@@ -47,12 +69,17 @@ def main():
     parser.add_argument('--endpoint-name')
     parser.add_argument('--key-env',default='CUEGLIDE_API_KEY')
     parser.add_argument('--secrets-dir',type=Path)
-    parser.add_argument('--mode',choices=['capture','grounding','heldout'],default='capture')
+    parser.add_argument('--mode',choices=['capture','grounding','heldout','product'],default='capture')
+    parser.add_argument('--max-calls',type=int,default=40,help='product mode: hard cap on vision HTTP calls')
     parser.add_argument('--structured',action='store_true')
-    parser.add_argument('--presence-compare',choices=['compare','compact','production'])
+    parser.add_argument('--presence-compare',choices=['compare','compact','production','canvas','product_route'])
     parser.add_argument('--grounding-modes',nargs='+')
     args=parser.parse_args()
     config=None
+    if args.mode=='product':
+        try: config,row=product_endpoint(args.endpoints,args.endpoint_name,args.key_env)
+        except ValueError as exc: parser.error(str(exc))
+        return heldout_bench(config=config,presence_compare='product_route',product={'endpoint':row,'max_calls':args.max_calls})
     if args.model or args.mode!='capture':
         try: config=endpoint_config(args.endpoints,args.endpoint_name,args.key_env,args.secrets_dir)
         except ValueError as exc: parser.error(str(exc))
@@ -171,7 +198,7 @@ def grounding_bench(limit=40, modes=None, improved=False, structured=False, *, c
     print('FINAL '+json.dumps(totals),flush=True)
 
 
-def heldout_bench(*, config=None, presence_compare=False):
+def heldout_bench(*, config=None, presence_compare=False, product=None):
     """Frozen new layouts; three schema conditions interleaved, no tuning."""
     import base64
     import io
@@ -186,7 +213,15 @@ def heldout_bench(*, config=None, presence_compare=False):
         'short_schema':v.OpenAICompatVision(*config,extra_body={'response_format':{'type':'json_schema','json_schema':{'name':'box','strict':True,'schema':v.GROUNDING_SCHEMA}}}),
         'no_schema':v.OpenAICompatVision(*config,structured_grounding=False),
     }
-    if presence_compare=='production':
+    if presence_compare=='product_route':
+        variants={'product_route':None}
+        if product is not None:
+            # Same route with browser-chrome-like UIA buttons so live median-height plausibility applies.
+            variants['product_route_browser_uia']=None
+            ProductRoute.budget={'max':int(product.get('max_calls',40)),'used':0}
+    elif presence_compare=='canvas':
+        variants={'schema':v.OpenAICompatVision(*config),'registered_shape':v.OpenAICompatVision(*config,structured_grounding=False,extra_body={'max_tokens':256})}
+    elif presence_compare=='production':
         variants={'production':v.OpenAICompatVision(*config)}
     elif presence_compare:
         variants={name:PresenceExperiment(config,name) for name in (('compact_fields',) if presence_compare=='compact' else ('separate_fields','crop_verify'))}
@@ -232,6 +267,18 @@ def heldout_bench(*, config=None, presence_compare=False):
         for variant in range(9):
             original=next(c for c in cases if c['variant']==variant)
             cases.append(dict(original,target=-1,query='다음 버튼',truth=None))
+        if presence_compare in ('canvas','product_route'):
+            page=browser.new_page(viewport={'width':1280,'height':900})
+            page.goto(Path('benchmark/fixtures/canvas.html').resolve().as_uri())
+            box=page.locator('#picture').bounding_box()
+            x,y,w,h=page.locator('#picture').evaluate('e=>JSON.parse(e.dataset.fixtureButton)')
+            truth={'x':box['x']+x,'y':box['y']+y,'width':w,'height':h}
+            im=Image.open(io.BytesIO(page.screenshot())).convert('RGB');dims=v._dimensions(*im.size,1024,32);im=im.resize(dims,Image.Resampling.BOX)
+            output=io.BytesIO();im.save(output,format='PNG',compress_level=1);data=output.getvalue()
+            for index,query in enumerate(['그림','그림 버튼','그림버튼']):
+                cases.append({'variant':10,'target':index,'query':query,'truth':truth,'dpr':1,'zoom':1,'px':dims,'bytes':len(data),'image':data})
+            page.close()
+            cases=[c for c in cases if c['variant']==10 or c['truth'] is None]
         browser.close()
     print('MANIFEST '+json.dumps([{k:v for k,v in c.items() if k!='image'} for c in cases],ensure_ascii=True),flush=True)
     records=[]
@@ -247,7 +294,10 @@ def heldout_bench(*, config=None, presence_compare=False):
                 def measured(messages):
                     response=model(messages);answers.append(response);return response
                 with patch.object(v,'capture',return_value=(c['image'],(0,0,1280,900))):
-                    located=v.locate(c['query'],1,measured)
+                    if condition.startswith('product_route'):
+                        route=ProductRoute(config,c['image'],endpoint=(product or {}).get('endpoint'),browser_uia=condition.endswith('browser_uia'))
+                        located=route.find(c['query']);answers.append(route.diagnostic);model=route
+                    else: located=v.locate(c['query'],1,measured)
                 answer=json.dumps(answers)
                 category=getattr(located,'reason',None) or 'format_or_absent'
                 if c['truth'] is None:
@@ -267,6 +317,71 @@ def heldout_bench(*, config=None, presence_compare=False):
         wrong_positive=sum(r['category']=='localisation' for r in positive)
         summaries[condition]={'positive_n':len(positive),'positive_accuracy':tp/len(positive),'negative_n':len(negative),'negative_rejection_rate':sum(r['hit'] for r in negative)/len(negative),'false_positives':fp,'precision':tp/(tp+fp+wrong_positive) if tp+fp+wrong_positive else None,'n':len(rows),'hit_rate':sum(r['hit'] for r in rows)/len(rows),'p50_ms':statistics.median(times),'p95_ms':times[math.ceil(len(times)*.95)-1],'mean_completion_tokens':statistics.mean(tokens) if tokens else None}
     print('HELDOUT_FINAL '+json.dumps(summaries),flush=True)
+
+
+class ProductRoute:
+    """Real Tools/resolver/Model HTTP path, only desktop pixels/UIA are fake."""
+    budget=None
+
+    def __init__(self,config,png,endpoint=None,browser_uia=False):
+        from types import SimpleNamespace
+        from urllib.parse import urlsplit
+        import io
+        from PIL import Image
+        from cueglide.hud import models
+        from cueglide.hud.policy import Policy
+        from cueglide.hud.tools import Tools
+        base,name,key=config;host=urlsplit(base).hostname
+        policy=Policy(allowed_model_hosts=(host,),trusted_vision_hosts=(host,))
+        if endpoint is None:
+            endpoint={'id':'visionbench','name':'bench','kind':'openai','base_url':base,'model':name,'vision':True,'enabled':True}
+            settings={'endpoints':[endpoint],'vision_model':'visionbench'}
+        else:
+            # Product registration shape: vision follows the selected chat model ('auto').
+            settings={'endpoints':[dict(endpoint)],'vision_model':'auto','subscriptions':{'claude':False,'codex':False}}
+        model=models.get(endpoint['id'],policy=policy,settings=settings,secret_getter=lambda id:key)
+        image=Image.open(io.BytesIO(png)).convert('RGBA')
+        self.frame=(v._png(image.tobytes('raw','BGRA'),*image.size,maximum=None),(0,0,1280,900))
+        from cueglide.core import Target
+        chrome=[Target(f'uia:{i}',label,'Button',(8+i*40,44,40+i*40,78)) for i,label in enumerate(('뒤로','앞으로','새로고침','즐겨찾기'))] if browser_uia else []
+        desktop=SimpleNamespace(list_windows=lambda:[{'hwnd':1,'title':'Fixture canvas','app':'chrome'}],snapshot=lambda hwnd:list(chrome),document_state=lambda hwnd:{'hwnd':hwnd,'title':'Fixture canvas'})
+        self.tools=Tools(desktop=desktop,policy=policy,model=model,vision=SimpleNamespace(capture=lambda *a,**kw:self.frame,locate=v.locate,revalidate=v.revalidate))
+        self.tools.settings=settings;self.tools.secret_getter=lambda id:key
+        self.last_usage={};self.diagnostic={}
+
+    def find(self,query):
+        from unittest.mock import patch
+        from cueglide.hud import models
+        calls=[];original=models._request
+        def observed(url,key,payload=None,timeout=3,policy=None):
+            """Record request shape and sanitized raw reply; never images, hosts or keys."""
+            budget=ProductRoute.budget
+            if budget is not None:
+                if budget['used']>=budget['max']: raise models.ModelError('bench call budget exhausted')
+                budget['used']+=1
+            row={'schema_sent':'response_format' in (payload or {}),'max_tokens':(payload or {}).get('max_tokens'),
+                 'temperature':(payload or {}).get('temperature'),'thinking':((payload or {}).get('chat_template_kwargs') or {}).get('enable_thinking'),
+                 'grounding_system':bool((payload or {}).get('messages')) and payload['messages'][0].get('content')==v.GROUNDING_SYSTEM}
+            start=time.perf_counter()
+            try:
+                result=original(url,key,payload,timeout,policy)
+                message=(result.get('choices') or [{}])[0].get('message') or {}
+                content=message.get('content')
+                row['raw']=v._sanitize_raw(content,600)[0] if content is not None else None
+                row['reasoning_present']=bool(message.get('reasoning_content') or message.get('reasoning'))
+                row['finish_reason']=(result.get('choices') or [{}])[0].get('finish_reason')
+                usage=result.get('usage') or {};self.last_usage=usage
+                return result
+            except Exception as exc:
+                row['error']=type(exc).__name__;raise
+            finally:
+                row['ms']=round((time.perf_counter()-start)*1000,1);calls.append(row)
+        try:
+            with patch.object(v,'capture',return_value=self.frame),patch.object(models,'_request',observed):
+                result=self.tools.run('find',{'query':query},{'window':{'hwnd':1,'title':'Fixture canvas','app':'chrome'}})
+            self.diagnostic={'ok':result.get('ok'),'key':result.get('key'),'search':result.get('search',getattr(self.tools,'_find_diagnostics',{})),'calls':calls}
+            return result.get('data') or [] if result.get('ok') else []
+        finally:self.tools.close()
 
 
 class PresenceExperiment:

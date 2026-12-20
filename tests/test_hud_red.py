@@ -229,7 +229,9 @@ class RedTests(unittest.TestCase):
             self.assertEqual(mutations[0],('bounds',(123,b['x'],b['y'],b['w'],b['h']),{'pids':{41}}))
             events=[]
             while not packets.empty():events.extend(sse(io.BytesIO(packets.get_nowait())))
-            self.assertIn(('window',result),events)
+            # emitted_epoch_ms is the server emit clock added to every event.
+            self.assertIn(('window',result),[(e,{k:v for k,v in d.items() if k!='emitted_epoch_ms'}) for e,d in events])
+            self.assertTrue(all(type(d.get('emitted_epoch_ms')) is float for e,d in events if e=='window'))
             self.assertEqual(request('/api/settings')[1]['miniMode'],'mini')
 
     def test_mini_settings_defaults_match_binding_contract(self):
@@ -554,10 +556,10 @@ class RedTests(unittest.TestCase):
                     self.assertTrue(any(e=='approval' for e,d in events))
                     self.assertEqual(desktop.actions,[])
 
-    def test_tiers_normal_field_enter_next_turn_is_permitted(self):
+    def test_tiers_normal_field_enter_next_turn_is_sensitive(self):
         self._check_enter_readback(False)
 
-    def test_tiers_changed_readback_enter_is_unpermitted(self):
+    def test_tiers_changed_readback_enter_is_sensitive(self):
         self._check_enter_readback(True)
 
     def _check_enter_readback(self,mismatch):
@@ -587,12 +589,9 @@ class RedTests(unittest.TestCase):
             events.append((e,d))
             if e=='approval':agent.approve(d['id'],False)
         agent.emit=emit;agent.begin_turn();agent.chat('이제 엔터')
-        if mismatch:
-            self.assertTrue(any(e=='approval' and d.get('tier')=='unpermitted' for e,d in events),events)
-            self.assertEqual(desktop.actions,[])
-        else:
-            self.assertFalse(any(e=='approval' for e,d in events),events)
-            self.assertTrue(any(n=='press_keys' for n,a in desktop.actions))
+        self.assertTrue(any(e=='approval' and d.get('tier')=='sensitive' and d.get('risk')=='high'
+                            for e,d in events),events)
+        self.assertEqual(desktop.actions,[])
 
     def test_review_3_secret_labels_never_leak(self):
         from cueglide.core import Target

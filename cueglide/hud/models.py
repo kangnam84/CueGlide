@@ -896,12 +896,13 @@ class Model:
             self.last_model_id = candidate
             return result
 
-    def vision(self, messages, cancel=None, emit=None):
+    def vision(self, messages, cancel=None, emit=None, structured_grounding=None):
         if self.id == 'claude-local' or self.id in SUBSCRIPTION_MODELS:
             raise ModelError('구독 CLI 비전 미지원. CP 모델을 선택하세요.')
         import copy
         request_model = copy.copy(self)
         request_model._vision_emit = emit if emit is not None else self.emit
+        request_model._structured_grounding = structured_grounding
         return request_model._run(messages, None, True, cancel)['content'] or ''
 
     def _chat(self, messages, tools, vision, depth="balanced", cancel=None):
@@ -945,6 +946,21 @@ class Model:
         if row is not None and 'qwen' in name.lower():
             payload['temperature'] = 0
             payload['chat_template_kwargs'] = {'enable_thinking': depth == 'deep' and not (vision or _has_image(messages))}
+        if vision:
+            from .vision import GROUNDING_SYSTEM, GROUNDING_SCHEMA
+            grounding = bool(messages and messages[0].get('role') == 'system'
+                             and messages[0].get('content') == GROUNDING_SYSTEM)
+            supported = getattr(self, '_structured_grounding', None)
+            if supported is None:
+                supported = row is not None and 'qwen' in name.lower()
+            if grounding:
+                payload['temperature'] = 0
+                if supported:
+                    payload['max_tokens'] = 128
+                    payload['response_format'] = {'type': 'json_schema', 'json_schema': {
+                        'name': 'box', 'strict': True, 'schema': GROUNDING_SCHEMA}}
+            # Unknown endpoints retain labeled-JSON prompting and the strict
+            # vision parser. No paid retry or coordinate-only fallback.
         if self.id.startswith('gemini-'):
             payload['reasoning_effort'] = {'fast': 'low', 'balanced': 'medium', 'deep': 'high'}[depth]
         if self.id.startswith('gemini-'):
@@ -1100,6 +1116,47 @@ def registry(policy=None, subscriptions=None, refresh=False, settings=None, secr
         result.append(ModelSpec(id,_family_label(provider,family),'subscription',False,True,not reason,reason,
                                 context_window=context_window(id),context_window_source=_context_windows.get(id,(32768,'conservative_fallback'))[1]))
     return result
+
+
+def vision_models(policy=None, settings=None, secret_getter=None, refresh=False):
+    """Picker capabilities; availability and cloud consent remain independent."""
+    return [row for row in registry(policy=policy, settings=settings,
+                                   secret_getter=secret_getter, refresh=refresh)
+            if row.vision and row.enabled]
+
+
+def supports_vision(model_id, settings=None, policy=None):
+    """Network-free capability validation; does not imply cloud consent."""
+    if not isinstance(model_id, str): return False
+    model_id = resolve_id(model_id)
+    row = _endpoint(model_id, settings, policy)
+    if row is not None:
+        return row['enabled'] and row['kind'] == 'openai' and row['vision']
+    return (model_id.startswith('gemini-') and
+            FAMILY_RANK['gemini'].get(model_id.removeprefix('gemini-'), 0) > 0)
+
+
+def resolve_vision_model(settings, *, chat_model=None, policy=None,
+                         secret_getter=None, emit=None, session_id=None, pool=None):
+    """Resolve without discovery or sending images; transport still enforces policy.
+
+    `chat_model` is the current Model object (or id). Without it, the optional
+    transient settings['model'] id is used. Invalid selections follow capable
+    chat, never an arbitrary other provider. No settings are mutated.
+    """
+    config = dict(_settings(settings))
+    if policy is None: policy = getattr(chat_model, 'policy', None)
+    def capable(model_id):
+        return supports_vision(model_id, config, policy)
+    chat_id = chat_model if isinstance(chat_model, str) else getattr(chat_model, 'id', config.get('model'))
+    selected = config.get('vision_model', 'auto')
+    chosen = selected if selected != 'auto' and capable(selected) else chat_id
+    if not capable(chosen): return None
+    return get(chosen, policy=policy, settings=config,
+               secret_getter=secret_getter if secret_getter is not None else getattr(chat_model, 'secret_getter', None),
+               emit=emit if emit is not None else getattr(chat_model, 'emit', None),
+               session_id=session_id if session_id is not None else getattr(chat_model, 'session_id', None),
+               pool=pool if pool is not None else getattr(chat_model, 'pool', None))
 
 
 def get(id, policy=None, settings=None, emit=None, session_id=None, secret_getter=None, pool=None):

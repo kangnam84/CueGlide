@@ -370,3 +370,11 @@ def test_action_outcome_placeholders():
         for key, placeholders in expected.items():
             assert values[key].strip(), (lang, key)
             assert set(re.findall(r'\{\w+\}', values[key])) == placeholders, (lang, key)
+
+
+def test_vision_model_settings_messages():
+    for lang, values in MESSAGES.items():
+        for suffix in ('label', 'auto', 'help', 'unavailable'):
+            key = 'settings.visionModel.' + suffix
+            assert values[key].strip(), (lang, key)
+            assert not re.findall(r'\{\w+\}', values[key]), (lang, key)

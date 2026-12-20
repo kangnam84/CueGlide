@@ -10,6 +10,96 @@ class Script:
     def __init__(self,*items): self.items=list(items); self.messages=[]
     def __call__(self,messages,schema): self.messages.append(messages); return self.items.pop(0)
 
+def test_continuation_stays_on_last_acted_window_after_external_foreground():
+    from cueglide.core import Target
+    from cueglide.hud.tools import DesktopError
+    desktop=FakeDesktop(); foreground=[1]; reads=[]; restored=[]; events=[]
+    fixture={'hwnd':1,'title':'Practice form','app':'msedge.exe'}; external={'hwnd':2,'title':'External user browser','app':'chrome.exe'}
+    desktop.list_windows=lambda:[fixture,external]
+    desktop.foreground_hwnd=lambda:foreground[0]; desktop.previous_foreground_hwnd=lambda:foreground[0]
+    def snapshot(hwnd): reads.append(hwnd); return [Target('name','이름','Edit',(0,0,10,10)),Target('email','이메일','Edit',(20,0,30,10))]
+    desktop.snapshot=snapshot
+    def focus(window): restored.append(window['hwnd']); foreground[0]=window['hwnd']
+    desktop.focus_window=focus
+    def emit(kind,data):
+        events.append((kind,data))
+        if kind=='approval': agent.approve(data['id'],True)
+    agent=Agent(emit,Tools(desktop),Script({'tool_calls':[call('find',query='이름'),call('click',target_id='name')]},{'content':'클릭했습니다'}))
+    agent.chat('이름 칸 눌러')
+    assert agent.context['_last_acted_window']['hwnd']==1
+    def fail(*args,**kwargs): foreground[0]=2; raise DesktopError('surface',reason_code='foreground_mismatch')
+    desktop.type_text=fail; agent.model=Script({'tool_calls':[call('type_text',text='홍길동')]},{'content':'실패했습니다'})
+    agent.chat('홍길동 써')
+    assert foreground[0]==2 and agent.context['_last_acted_window']['hwnd']==1
+    desktop.type_text=lambda hwnd,text,target=None:desktop.calls.append(('type',hwnd,text))
+    agent.model=Script({'content':'어느 창인가요?'})
+    agent.chat('그 아래 이메일 칸에도 a@example.com 넣어')
+    assert ('type',1,'a@example.com') in desktop.calls and 2 not in reads and 1 in restored
+    foreground[0]=2; before=len(reads); model=Script({'content':'should not be called'}); agent.model=model
+    answer=agent.chat('페이지 내용 요약해줘')
+    assert 'Practice form' in answer and 'External user browser' in answer
+    assert len(reads)==before and not model.messages
+    assert agent.context['window']['hwnd']==1
+    agent.model=Script({'content':'사용할 창을 확인해 주세요.'})
+    agent.chat('External user browser')
+    assert agent.context['window']['hwnd']==2 and '_last_acted_window' not in agent.context
+    assert len(reads)==before
+
+def test_turn_rebinds_unchosen_stale_window_and_blocks_other_window_capture():
+    desktop=FakeDesktop(); observed=[]; events=[]
+    rows=[{'hwnd':1,'title':'User Explorer','app':'explorer.exe'},{'hwnd':2,'title':'Fixture','app':'msedge.exe'}]
+    desktop.list_windows=lambda:rows
+    desktop.previous_foreground_hwnd=lambda:2; desktop.foreground_hwnd=lambda:2
+    class Vision:
+        def describe(self,hwnd,question,model): observed.append(hwnd); return '화면 설명'
+    tools=Tools(desktop,vision=Vision(),model=lambda *a:''); tools._ensure_vision=lambda:None
+    agent=Agent(lambda k,v:events.append((k,v)),tools,Script({'tool_calls':[call('look',question='설명')]},{'content':'화면 설명'}))
+    agent.context={'window':rows[0],'target_id':'old','target':{'name':'old'}}
+    agent.chat('이 화면 설명해줘')
+    assert agent.context['window']['hwnd']==2 and observed==[2] and agent.context.get('target_id') is None
+    refused=tools.run('look',{'question':'설명','window':'User Explorer'},agent._context_snapshot())
+    assert not refused['ok'] and refused['reason_code']=='window_bound_mismatch' and observed==[2]
+    desktop.previous_foreground_hwnd=lambda:1
+    agent.context={'window':rows[0]}; agent.model=Script({'tool_calls':[call('look',question='설명')]},{'content':'확인해주세요'})
+    agent.chat('이 화면 설명해줘')
+    assert agent.context['window'] is None and observed==[2]
+    assert any(k=='window_binding' and v.get('reason')=='tracker_foreground_conflict' for k,v in events)
+    foreground=[2]; desktop.foreground_hwnd=lambda:foreground[0]; desktop.previous_foreground_hwnd=lambda:2
+    def changing_rows(): foreground[0]=1; return rows
+    desktop.list_windows=changing_rows
+    assert agent._bootstrap_window() is None
+    assert events[-1][0]=='window_binding' and events[-1][1]['reason']=='foreground_changed'
+
+def test_approval_has_actual_target_keys_and_region_without_values():
+    from cueglide.core import Target
+    events=[]; tools=Tools(FakeDesktop()); tools.targets['a']=Target('a','주소창','Edit',(1,2,20,30))
+    def emit(kind,data):
+        events.append((kind,data))
+        if kind=='approval': agent.approve(data['id'],False)
+    agent=Agent(emit,tools,Script({'tool_calls':[call('press_keys',keys='alt+f4')]},{'content':'거절'}))
+    agent.context={'window':{'hwnd':1,'app':'chrome'},'target_id':'a','region':{'rect':[1,2,20,30],'hwnd':1,'set_at':agent.clock()}}
+    agent.chat('창 닫아')
+    row=next(v for k,v in events if k=='approval')
+    assert row['target']['id']=='a' and row['target']['is_address'] and row['keys']=='alt+f4'
+    assert row['region_rect']==[1,2,20,30] and 'value' not in row['target']
+    assert not any(k=='tool' and v['phase']=='start' for k,v in events)
+
+def test_local_clock_flag_and_real_model_iteration_counts(monkeypatch):
+    import pytest
+    events=[]; agent=Agent(lambda k,v:events.append((k,v)),Tools(FakeDesktop()),Script({'content':'입력했습니다'},{'content':'아직 하지 않았습니다'}))
+    monkeypatch.delenv('DOKKAEBI_LOCAL_TEST_CLOCK',raising=False)
+    with pytest.raises(PermissionError): agent.set_test_clock(lambda:100)
+    monkeypatch.setenv('DOKKAEBI_LOCAL_TEST_CLOCK','1'); now=[100.0]
+    agent.set_test_clock(lambda:now[0])
+    assert agent.clock()==agent.tools.clock()==100
+    now[0]=131; assert agent.tools.clock()==131
+    agent.chat('진행')
+    assert agent.model_iterations==agent.state()['model_iterations']==2
+    assert [v['model_iterations'] for k,v in events if k=='model_iteration']==[1,2]
+    agent.model=Script({'content':'확인했습니다'})
+    agent.chat('확인')
+    assert agent.state()['model_iterations']==1
+
 def test_denied_delete_never_uses_models_contradictory_execution_claim():
     from cueglide.core import Target
     desktop=FakeDesktop(); tools=Tools(desktop); events=[]
@@ -309,7 +399,8 @@ def test_vision_expiry_sse_uses_real_find_wall_clock_and_attempt_time(monkeypatc
     vision=SimpleNamespace(locate=lambda *a,**kw:[{'name':'그림','rect':[1,2,10,20]}])
     tools=Tools(desktop,vision=vision); tools._ensure_vision=lambda:None
     monkeypatch.setattr(module.time,'time',lambda:epoch[0])
-    agent=Agent(lambda k,v:events.append((k,v)),tools,Script({'tool_calls':[call('find',query='그림')]},{'content':'대상을 확인했습니다'}),clock=lambda:monotonic[0])
+    agent=Agent(lambda k,v:events.append((k,v)),tools,Script({'tool_calls':[call('find',query='그림')]},{'content':'대상을 확인했습니다'}))
+    monkeypatch.setenv('DOKKAEBI_LOCAL_TEST_CLOCK','1'); agent.set_test_clock(lambda:monotonic[0])
     agent.context={'window':{'hwnd':1,'app':'chrome'}}
     agent.chat('그림 찾아줘')
     found=next(v for k,v in events if k=='tool' and v['name']=='find' and v['phase']=='done')['target']
@@ -318,7 +409,7 @@ def test_vision_expiry_sse_uses_real_find_wall_clock_and_attempt_time(monkeypatc
     agent.model=Script({'tool_calls':[call('click',target_id=found['id'])]},{'content':'다시 찾아주세요'})
     agent.chat('거기 눌러')
     failed=next(v for k,v in events if k=='tool' and v['name']=='click' and v['phase']=='failed')
-    assert failed['reason_code']=='target_stale' and failed['age_ms']==30500
+    assert failed['reason_code']=='target_stale' and failed['age_ms']==30500,failed
     assert failed['attempt_epoch_ms']==1800000042125
     assert failed['target']['id']==found['id'] and failed['target']['found_at_epoch_ms']==found['found_at_epoch_ms']
     assert not desktop.calls and not any(k=='approval' for k,v in events)
@@ -645,7 +736,7 @@ def test_deictic_followup_restores_window_and_emits_bound_target():
     clicks=[v for k,v in events if k=='tool' and v['name']=='click']
     assert restored and all(v['target']['id']==selected for v in clicks)
     assert clicks[0]['args']['target_id']==selected
-    assert {'id','label','role','rect','hwnd','source','automation_id','is_address','found_at_epoch_ms'}==set(clicks[0]['target'])
+    assert {'id','label','role','rect','hwnd','source','automation_id','is_address','found_at_epoch_ms','app'}==set(clicks[0]['target'])
     assert not any(k=='tool' and v['name'] in ('focus_window','list_windows') for k,v in events)
     assert any(k=='context' and v.get('target_id')==selected for k,v in events)
 
@@ -1504,7 +1595,9 @@ def test_cross_turn_enter_and_single_approval_detail():
     agent.chat('이름 입력')
     agent.model=Script({'tool_calls':[call('press_keys',keys='enter')]},{'content':'완료'})
     agent.chat('이제 제출')
-    assert next(data for kind,data in events if kind=='approval')['tier']=='unpermitted'
+    assert next(data for kind,data in events if kind=='approval')['tier']=='sensitive'
+    approval=next(data for kind,data in events if kind=='approval')
+    assert approval['risk']=='high' and approval['name']=='press_keys' and approval['tool_call_id']=='press_keys'
 
 
 def test_cancel_keeps_successful_context_and_never_thinks_after_idle():

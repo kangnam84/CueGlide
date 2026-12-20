@@ -282,7 +282,7 @@ def test_native_click_allows_unbound_field_and_reports_surface_reason(monkeypatc
     monkeypatch.setattr(desktop,'ensure_input_ready',lambda hwnd,allow_unbound=False:checks.append(allow_unbound))
     monkeypatch.setattr(desktop,'_foreground_belongs',lambda hwnd:True)
     monkeypatch.setattr(desktop,'verification_point',lambda hwnd,rect:None)
-    monkeypatch.setattr(windows,'click',lambda *args:(_ for _ in ()).throw(RuntimeError('private details')))
+    monkeypatch.setattr(windows,'click',lambda *args,**kwargs:(_ for _ in ()).throw(RuntimeError('private details')))
     with pytest.raises(DesktopError) as error: desktop.click(1,Target('a','이름','Edit',(0,0,10,10)))
     assert checks==[True] and error.value.values['reason_code']=='click_surface_or_identity'
 
@@ -306,6 +306,131 @@ def test_transport_scoped_completeness_tracks_unknown_intervals_and_truncation(m
     for epoch in range(5000,5130): sink('vision_transport',row(epoch))
     assert 'coverage_truncated' in tools.vision_transport_snapshot(0)['reasons']
     assert tools.vision_transport_snapshot(5120)['complete']
+
+def test_native_input_ledger_records_dispatch_metadata_only(monkeypatch):
+    from types import SimpleNamespace
+    from cueglide import windows
+    import cueglide.hud.tools as module
+    desktop=module.Desktop(); tools=Tools(desktop); events=[]
+    monkeypatch.setattr(windows,'user',SimpleNamespace(GetForegroundWindow=lambda:77))
+    monkeypatch.setattr(module.time,'time',lambda:1234.5)
+    tools.input_emit=lambda kind,row:events.append((kind,row))
+    tools.set_input_context('actual-call')
+    for kind in ('click','type','keys'): desktop._input_dispatch(kind,42)
+    rows=tools.input_dispatch_snapshot()
+    assert rows['complete'] and rows['reasons']==[] and len(rows['records'])==3
+    assert all(set(row)=={'epoch_ms','tool_call_id','hwnd','foreground_hwnd','kind'} for row in rows['records'])
+    assert all(row['epoch_ms']==1234500 and row['hwnd']==42 and row['foreground_hwnd']==77 and row['tool_call_id']=='actual-call' for row in rows['records'])
+    assert len(events)==3 and all(kind=='input_dispatch' for kind,_ in events)
+    for _ in range(128): desktop._input_dispatch('keys',42)
+    assert tools.input_dispatch_snapshot()['reasons']==['coverage_truncated']
+    assert tools.input_dispatch_snapshot(1234501)['complete']
+    assert Tools(FakeDesktop()).input_dispatch_snapshot()['reasons']==['uninstrumented_backend']
+
+def test_value_pattern_dispatch_hook_is_at_write_not_probe():
+    from types import SimpleNamespace
+    from cueglide.hud.tools import type_literal
+    order=[]
+    class Pattern:
+        Value=''; IsReadOnly=False
+        def SetValue(self,value): order.append('write'); self.Value=value
+    pattern=Pattern(); node=SimpleNamespace(GetValuePattern=lambda:pattern)
+    type_literal(node,'private text',lambda:order.append('check'),lambda unit:None,dispatch=lambda:order.append('dispatch'))
+    assert order[-2:]==['dispatch','write'] and order.count('dispatch')==1
+
+def test_independent_vision_provider_used_for_policy_adapter_and_ledger(monkeypatch):
+    from cueglide.hud import models
+    from cueglide.hud.policy import Policy
+    from cueglide.hud.vision import transport_record
+    from dataclasses import replace
+    calls=[]
+    endpoint={'id':'visual','name':'Vision','kind':'openai','base_url':'http://127.0.0.1:1234/v1','model':'qwen-example','enabled':True,'vision':True}
+    settings={'endpoints':[endpoint],'vision_model':'visual'}
+    def vision(model,messages,cancel=None,emit=None):
+        calls.append(model.id); transport_record(endpoint['base_url'],'allowed',42,provider='qwen',emit=emit); return '화면 설명'
+    monkeypatch.setattr(models.Model,'vision',vision)
+    class Vision:
+        def describe(self,hwnd,question,model): return model([])
+    chat=models.get('claude-local',settings=settings)
+    tools=Tools(FakeDesktop(),vision=Vision(),model=chat); tools.settings=settings
+    result=tools.run('look',{'question':'설명'},{'window':{'hwnd':1,'app':'chrome'}})
+    assert result['ok'] and calls==['visual'] and tools.model is chat
+    ledger=tools.vision_transport_snapshot()
+    assert ledger['records'][0]['provider']=='qwen' and ledger['complete']
+    tools.model=None  # explicit vision selection also works without chat
+    assert tools.run('look',{'question':'설명'},{'window':{'hwnd':1,'app':'chrome'}})['ok']
+    tools.settings=dict(settings,vision_model='auto')
+    assert tools._resolve_vision() is None
+    external=dict(endpoint,base_url='https://vision.example.invalid/v1')
+    tools.settings={'endpoints':[external],'vision_model':'visual'}
+    tools.policy=Policy(allowed_model_hosts=('vision.example.invalid',),trusted_vision_hosts=(),cloud_vision=False,endpoints=(external,),endpoints_configured=True)
+    before=len(calls)
+    result=tools.run('look',{'question':'설명'},{'window':{'hwnd':1,'app':'chrome'}})
+    assert not result['ok'] and result['key']=='server.error.cloud_vision' and len(calls)==before
+    assert tools.vision_transport_snapshot()['records'][-1]['policy_decision']=='blocked'
+
+def test_fixture_address_readback_is_gated_exact_and_before_enter(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    from contextlib import nullcontext
+    from cueglide import windows
+    from cueglide.hud.tools import Desktop
+    actual=['http://127.0.0.1:8765/form.html']; order=[]; events=[]
+    class Pattern:
+        @property
+        def Value(self): order.append('readback'); return actual[0]
+    node=SimpleNamespace(ControlTypeName='EditControl',Name='주소창',GetValuePattern=lambda:Pattern())
+    auto=SimpleNamespace(UIAutomationInitializerInThread=lambda:nullcontext(),SendKeys=lambda value:order.append('enter'))
+    monkeypatch.setitem(sys.modules,'uiautomation',auto)
+    monkeypatch.setattr(windows,'user',SimpleNamespace(GetForegroundWindow=lambda:42))
+    desktop=Desktop(); desktop._ensure_input_window=lambda hwnd:None
+    desktop._checked_focus=lambda *a,**kw:(node,('address',))
+    tools=Tools(desktop); tools.fixture_url_allowlist=(actual[0],'https://private.example.invalid/account','file:///private')
+    tools.input_emit=lambda kind,row:events.append((kind,row))
+    target=Target('address','주소창','Edit',(0,0,10,10))
+    monkeypatch.delenv('DOKKAEBI_LOCAL_TEST_READBACK',raising=False)
+    desktop.press_keys(42,'enter',target=target)
+    assert order==['enter'] and not any(k=='address_readback' for k,v in events)
+    monkeypatch.setenv('DOKKAEBI_LOCAL_TEST_READBACK','1'); order.clear(); events.clear()
+    desktop.press_keys(42,'enter',target=target)
+    assert order==['readback','enter']
+    row=next(v for k,v in events if k=='address_readback')
+    assert row['value']==actual[0] and row['match'] and row['hwnd']==42 and isinstance(row['epoch_ms'],int)
+    for private in ('http://127.0.0.1:8765/form.html?secret=private','https://private.example.invalid/account','file:///private'):
+        actual[0]=private; events.clear(); desktop.press_keys(42,'enter',target=target)
+        row=next(v for k,v in events if k=='address_readback')
+        assert row['value'] is None and not row['match'] and private not in str(events)
+
+def test_i3_normalization_and_post_input_enter_stay_high():
+    from cueglide.hud.tools import classify,classify_risk,risk_match
+    context={'window':{'hwnd':1,'app':'chrome'},'target_id':'a','target':{'name':'이름','role':'Edit'},'_typed_target':[1,'a'],'_verified_enter':True}
+    for keys in ('Win+X','Ctrl+Shift+Esc','LWin+R','RWin+R','Ｗｉｎ＋Ｒ','win\u200b+r','shift+ctrl+escape','enter'):
+        action={'name':'press_keys','args':{'keys':keys}}
+        assert classify_risk(action,context)=='high' and classify(action,context)=='sensitive'
+    context.pop('_typed_target'); context['_agent_input_windows']=[1]; context['target_id']='another'
+    assert classify({'name':'press_keys','args':{'keys':'enter'}},context)=='sensitive'
+    for label in ('Ｄｅｌｅｔｅ','de\u200blete','de\ufeffle\u00adte','\u202eeteleD\u202c','\u202e제삭\u202c'):
+        assert risk_match(label,'delete') or risk_match(label,'삭제')
+        assert classify({'name':'click','args':{}},dict(context,target={'name':label}))=='sensitive'
+    assert not risk_match('Sender','send') and not risk_match('Payee nickname','pay')
+
+def test_public_target_known_password_metadata_has_no_values():
+    tools=Tools(FakeDesktop()); tools.targets['a']=Target('a','비밀번호','Edit',(0,0,10,10))
+    tools.desktop.target_password_flag=lambda hwnd,key:True
+    row=tools.public_target({'target_id':'a'},{'window':{'hwnd':1,'app':'msedge.exe'}})
+    assert row['is_password'] is True and row['app']=='edge' and 'value' not in row
+    tools.desktop.target_password_flag=lambda hwnd,key:None
+    assert 'is_password' not in tools.public_target({'target_id':'a'},{'window':{'hwnd':1}})
+
+def test_vision_send_refuses_window_binding_changed_after_capture():
+    import pytest
+    from cueglide.hud.tools import DesktopError
+    sent=[]; tools=Tools(FakeDesktop(),model=lambda messages:sent.append(messages))
+    tools._ensure_vision=lambda:None; tools._capture_bound_hwnd=1
+    guarded=tools._vision_model()
+    tools._capture_bound_hwnd=2
+    with pytest.raises(DesktopError) as error: guarded([])
+    assert error.value.code=='window_bound' and not sent
 
 class VerifiedDesktop(FakeDesktop):
     def __init__(self):
@@ -1412,6 +1537,8 @@ def test_normalized_risk_tokens_card_fields_and_cross_turn_paste():
     context['_typed_this_turn']=False
     assert tools.high_risk('press_keys',{'keys':'enter'},context)
     context['target_id']='other'
+    assert tools.high_risk('press_keys',{'keys':'enter'},context)
+    context['window']={'hwnd':2}
     assert not tools.high_risk('press_keys',{'keys':'enter'},context)
 
 

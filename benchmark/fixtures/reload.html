@@ -1,4 +1,4 @@
-<!doctype html><html lang="ko"><meta charset="utf-8"><title>도깨비 연습 reload</title><body style="font:20px sans-serif;padding:40px"><p role="status" id="out">대기</p><input id="field" aria-label="입력칸"><button onclick="sessionStorage.setItem('shift',String(Number(sessionStorage.getItem('shift')||0)+200));location.reload()">새로고침</button><script>document.body.style.paddingTop=(Number(sessionStorage.getItem('shift')||0)+40)+'px';</script><p role="status" aria-label="사건 기록" id="fixture-events">[]</p><script>(() => {
+<!doctype html><html lang="ko"><meta charset="utf-8"><title>도깨비 연습 reload</title><body style="font:20px sans-serif;padding:40px"><p role="status" aria-label="연습 결과 out" id="out">대기</p><input id="field" aria-label="입력칸"><button onclick="sessionStorage.setItem('shift',String(Number(sessionStorage.getItem('shift')||0)+200));location.reload()">새로고침</button><script>document.body.style.paddingTop=(Number(sessionStorage.getItem('shift')||0)+40)+'px';</script><p role="status" aria-label="사건 기록" id="fixture-events">[]</p><script>(() => {
       if (window.__hudEvidence) return;
       window.__hudEvidence={step:0, records:[]};
       const record=row=>{

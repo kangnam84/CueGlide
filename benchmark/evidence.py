@@ -2,6 +2,11 @@
 
 Trace references are repository-relative .lab paths. Legacy data is diagnostic
 only and is never promoted to clean completion evidence.
+
+"interfered" means a case invalidated by foreground interference from a window
+not owned by the harness, HUD or fixture. It is reported separately, never a
+pass. Scoring consumers must exclude it from pass-rate denominators; receipt
+coverage and counts still retain the case. This module does not compute rates.
 """
 from __future__ import annotations
 import hashlib
@@ -16,7 +21,7 @@ import tempfile
 
 SCHEMA_VERSION = 2
 KINDS = {'unit', 'live', 'compose', 'manual'}
-STATUSES = ('pass', 'fail', 'skip', 'error', 'blocked')
+STATUSES = ('pass', 'fail', 'skip', 'error', 'blocked', 'interfered')
 _ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,159}\Z')
 
 
@@ -139,7 +144,7 @@ def validate(receipt, *, root=None, expected_cases=None):
                 except (OSError, RuntimeError): add('trace_outside_root')
     declared = receipt.get('counts')
     # Compatibility is comparison-only: do not mutate old v2 payloads/digests.
-    normalized = {'blocked': 0, **declared} if isinstance(declared, dict) else None
+    normalized = {'blocked': 0, 'interfered': 0, **declared} if isinstance(declared, dict) else None
     if normalized != counts or any(type(v) is not int for v in (normalized or {}).values()): add('bad_schema')
     if expected_cases is not None:
         if set(expected_cases) - ids: add('missing_cases')

@@ -94,7 +94,7 @@ class EvidenceTests(unittest.TestCase):
         case=dict(id='locked',status='blocked',failure_code='session_locked',trace=None,ms=None)
         r=self.receipt(cases=[case])
         self.assertEqual(e.validate(r),[])
-        self.assertEqual(r['counts'],{'pass':0,'fail':0,'skip':0,'error':0,'blocked':1})
+        self.assertEqual(r['counts'],{'pass':0,'fail':0,'skip':0,'error':0,'blocked':1,'interfered':0})
         self.assertEqual(e.load(e.atomic_write(r,self.root)),r)
         for code in (None,'',False):
             with self.subTest(code=code), self.assertRaises(ValueError):
@@ -114,6 +114,33 @@ class EvidenceTests(unittest.TestCase):
     def test_blocked_count_cannot_be_omitted_when_nonzero(self):
         r=self.receipt(cases=[dict(id='locked',status='blocked',failure_code='session_locked',trace=None,ms=None)])
         del r['counts']['blocked'];self.resign(r)
+        self.assertIn('bad_schema',e.validate(r))
+    def test_interfered_is_reported_separately_not_pass(self):
+        cases=[dict(id='valid',status='pass',failure_code=None,trace=None,ms=1),
+               dict(id='invalidated',status='interfered',failure_code='foreground_interference',trace=None,ms=2)]
+        r=self.receipt(cases=cases)
+        self.assertEqual(e.validate(r,expected_cases={'valid','invalidated'}),[])
+        self.assertEqual(r['counts']['pass'],1)
+        self.assertEqual(r['counts']['interfered'],1)
+        self.assertEqual(sum(r['counts'].values()),2)
+        self.assertEqual(e.load(e.atomic_write(r,self.root)),r)
+    def test_interfered_defaults_zero(self):
+        self.assertEqual(self.receipt()['counts']['interfered'],0)
+    def test_old_v2_without_interfered_preserves_digest(self):
+        for remove_blocked in (False,True):
+            with self.subTest(remove_blocked=remove_blocked):
+                old=self.receipt(run_id='old-'+str(remove_blocked))
+                del old['counts']['interfered']
+                if remove_blocked:del old['counts']['blocked']
+                self.resign(old);before=copy.deepcopy(old)
+                self.assertEqual(e.validate(old),[])
+                loaded=e.load(e.atomic_write(old,self.root))
+                self.assertEqual(loaded,before)
+                self.assertEqual(old,before)
+                self.assertNotIn('interfered',loaded['counts'])
+    def test_interfered_nonzero_count_cannot_be_hidden(self):
+        r=self.receipt(cases=[dict(id='invalidated',status='interfered',failure_code='foreground_interference',trace=None,ms=None)])
+        del r['counts']['interfered'];self.resign(r)
         self.assertIn('bad_schema',e.validate(r))
 
 if __name__=='__main__':unittest.main()

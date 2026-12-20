@@ -1,6 +1,7 @@
 import http.client
 import json
 import threading
+import time
 import pytest
 from cueglide.hud.server import HUDServer
 
@@ -301,6 +302,55 @@ def test_transport_case_scope_with_real_tools_excludes_only_prior_unknown(server
     assert scoped['complete'] is False and 'uninstrumented_adapter' in scoped['reasons']
 
 
+def test_vision_settings_validate_and_apply_without_chat(server,monkeypatch):
+    from cueglide.hud import models
+    from types import SimpleNamespace as NS
+    seen=[]
+    def supports(ident,**kwargs):seen.append((ident,kwargs));return ident=='fixture-vision'
+    monkeypatch.setattr(models,'supports_vision',supports)
+    server.agent.tools=NS();server.agent.model=None
+    assert server.settings()['vision_model']=='auto'
+    assert server.settings({'vision_model':'fixture-vision'})['vision_model']=='fixture-vision'
+    assert server.agent.tools.settings['vision_model']=='fixture-vision'
+    assert callable(server.agent.tools.secret_getter)
+    for bad in ('unknown','',None,1):
+        with pytest.raises(ValueError):server.settings({'vision_model':bad})
+    assert server.settings()['vision_model']=='fixture-vision'
+    assert server.settings({'vision_model':'auto'})['vision_model']=='auto'
+    assert seen[0][1]['settings']['vision_model']=='fixture-vision'
+
+
+def test_local_instrumentation_endpoints_are_flag_gated(server,monkeypatch):
+    from types import SimpleNamespace as NS
+    from unittest.mock import Mock
+    server.agent.tools=NS();server.agent.set_test_clock=Mock()
+    monkeypatch.delenv('DOKKAEBI_LOCAL_TEST_READBACK',raising=False)
+    monkeypatch.delenv('DOKKAEBI_LOCAL_TEST_CLOCK',raising=False)
+    assert api(server,'POST','/api/test/fixtures',{'urls':['http://127.0.0.1:123/form.html']})[0]==404
+    assert api(server,'POST','/api/test/clock',{'advance_s':301})[0]==404
+    monkeypatch.setenv('DOKKAEBI_LOCAL_TEST_READBACK','1')
+    for bad in ('file:///tmp/form.html','http://example.invalid/form','http://u:p@127.0.0.1/a'):
+        assert api(server,'POST','/api/test/fixtures',{'urls':[bad]})[0]==400
+    assert api(server,'POST','/api/test/fixtures',{'urls':['http://127.0.0.1:123/form.html']})[0]==200
+    assert server.agent.tools.fixture_url_allowlist==('http://127.0.0.1:123/form.html',)
+    monkeypatch.setenv('DOKKAEBI_LOCAL_TEST_CLOCK','1')
+    assert api(server,'POST','/api/test/clock',{'advance_s':301})[1]['offset_s']==301
+    assert callable(server.agent.set_test_clock.call_args.args[0])
+    for bad in (-1,True,'301',float('inf')):
+        assert api(server,'POST','/api/test/clock',{'advance_s':bad})[0]==400
+
+
+def test_input_dispatch_endpoint_is_readonly_and_preserves_coverage(server):
+    from types import SimpleNamespace as NS
+    calls=[]
+    def snapshot(since_epoch_ms=None):
+        calls.append(since_epoch_ms)
+        return {'complete':False,'records':[],'reasons':['uninstrumented']}
+    server.agent.tools=NS(input_dispatch_snapshot=snapshot)
+    status,body=api(server,'GET','/api/input-dispatch?since_epoch_ms=1000')
+    assert status==200 and body['complete'] is False and calls==[1000]
+
+
 def test_auth_and_state(server):
     assert request(server, '/api/state', token=False)[0] == 403
     assert request(server, '/api/state', Origin='https://evil.example')[0] == 403
@@ -390,10 +440,49 @@ def test_sse_broadcast(server):
     server.emit('status', {'status': 'thinking'})
     for r in streams:
         assert r.readline() == b'event: status\n'
-        assert json.loads(r.readline().decode()[6:]) == {'status': 'thinking'}
+        data = json.loads(r.readline().decode()[6:])
+        assert type(data.pop('emitted_epoch_ms')) is float and data == {'status': 'thinking'}
         r.close()
     for c in connections:
         c.close()
+
+
+def sse_payload(text):
+    """Parse an SSE data line; the server-side emit time is checked, then removed."""
+    data = json.loads(text)
+    assert type(data.pop('emitted_epoch_ms')) is float
+    return data
+
+
+def test_sse_events_carry_emit_time_and_approval_request_turn(server):
+    def chat(text):
+        server.emit('approval', {'id': 'a1', 'risk': 'high'})
+        server.emit('approval_end', {'id': 'a1', 'allowed': False})
+        server.emit('address_readback', {'hwnd': 1, 'epoch_ms': 5.0})
+    server.agent.chat = chat
+    c = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=3)
+    c.request('GET', '/events?t=' + server.token)
+    r = c.getresponse()
+    assert r.readline() == b': connected\n'
+    assert r.readline() == b'\n'
+    try:
+        before = time.time() * 1000
+        status, response = request(server, '/api/chat', {'text': 'x'})
+        assert status == 200
+        rows = []
+        for _ in range(3):
+            event = r.readline().decode().strip()[7:]
+            rows.append((event, json.loads(r.readline().decode()[6:])))
+            assert r.readline() == b'\n'
+        assert [e for e, _ in rows] == ['approval', 'approval_end', 'address_readback']
+        assert all(d['turn'] == response['turn'] for e, d in rows[:2])
+        assert 'turn' not in rows[2][1] and rows[2][1]['epoch_ms'] == 5.0
+        times = [d['emitted_epoch_ms'] for _, d in rows]
+        assert before <= times[0] <= times[1] <= times[2] <= time.time() * 1000
+    finally:
+        r.close()
+        c.close()
+    server.emit('approval', {'id': 'outside'})  # no request: no invented turn
 
 
 def test_chat_response_turn_matches_all_sse_events(server):
@@ -915,7 +1004,7 @@ def test_region_cancel_busy_and_sse(server):
             line = stream.readline().decode().strip()
             if line.startswith('event: '):
                 event = line[7:]
-                data = json.loads(stream.readline().decode()[6:])
+                data = sse_payload(stream.readline().decode()[6:])
                 stream.readline()
                 if event != 'metrics':
                     events.append((event, data))
@@ -1017,7 +1106,7 @@ def test_region_clear_discards_preview_and_calls_agent(server, modern):
     while True:
         packet = client.get(timeout=1).decode()
         if packet.startswith('event: region'):
-            assert json.loads(packet.split('data: ', 1)[1]) == {'rect': None, 'reason': 'cleared'}
+            assert sse_payload(packet.split('data: ', 1)[1]) == {'rect': None, 'reason': 'cleared'}
             break
     server.clients.discard(client)
 
@@ -1211,14 +1300,14 @@ def test_tool_args_sse_recursive_cap_and_absent_field(server):
     try:
         server.emit('tool', {'phase': 'start', 'name': 'type_text', 'args': args})
         packet = client.get(timeout=1).decode()
-        body = json.loads(packet.split('data: ', 1)[1])
+        body = sse_payload(packet.split('data: ', 1)[1])
         assert len(body['args']['text']) == 120
         assert len(body['args']['nested'][0]['query']) == 120
         assert body['args']['nested'][0]['enabled'] is True
         assert body['args']['masked'] == '●●●● (16자)'
         assert args == original
         server.emit('tool', {'phase': 'start', 'name': 'list_windows'})
-        body = json.loads(client.get(timeout=1).decode().split('data: ', 1)[1])
+        body = sse_payload(client.get(timeout=1).decode().split('data: ', 1)[1])
         assert 'args' not in body
     finally:
         server.clients.discard(client)
@@ -1243,7 +1332,7 @@ def test_blue_masked_tool_args_remain_masked_in_sse(server, target, text):
         server.emit('tool', {'name': 'type_text', 'phase': 'start', 'args': safe})
         packet = client.get(timeout=1).decode()
         assert text not in packet and '5555-5555-5555-4444' not in packet
-        body = json.loads(packet.split('data: ', 1)[1])
+        body = sse_payload(packet.split('data: ', 1)[1])
         assert '●' in body['args']['text']
         assert len(body['args']['nested']['note']) == 120
         assert args['text'] == text
@@ -1267,7 +1356,7 @@ def test_real_agent_tool_start_forwards_args_with_fake_desktop(server):
         while True:
             packet = client.get(timeout=3).decode()
             if packet.startswith('event: tool'):
-                body = json.loads(packet.split('data: ', 1)[1])
+                body = sse_payload(packet.split('data: ', 1)[1])
                 if body['phase'] == 'start':
                     assert body['args'] == {'name': 'chrome'}
                     assert body['turn'] == response['turn']
@@ -1322,10 +1411,10 @@ def test_budget_limit_reason_and_message_key_forwarded_unchanged(server):
         for event in ('status', 'tool'):
             data = {'budget': dict(budget), 'reason': 'limit'}
             server.emit(event, data)
-            received = json.loads(client.get(timeout=1).decode().split('data: ', 1)[1])
+            received = sse_payload(client.get(timeout=1).decode().split('data: ', 1)[1])
             assert received == data and received['budget'] == budget
         server.emit('message', {'key': 'server.agent.limit_reached', 'text': 'limit reached'})
-        received = json.loads(client.get(timeout=1).decode().split('data: ', 1)[1])
+        received = sse_payload(client.get(timeout=1).decode().split('data: ', 1)[1])
         assert received['key'] == 'server.agent.limit_reached'
     finally:
         server.clients.discard(client)
@@ -1401,7 +1490,7 @@ def test_approval_rules_crud_auth_and_sse(server):
         assert status == 200 and result['rule']['enabled'] is False
         packet = client.get(timeout=1).decode()
         assert packet.startswith('event: rules')
-        assert json.loads(packet.split('data: ', 1)[1]) == request(server, '/api/approval-rules')[1] | {'suggestions': {'allowed': False, 'suggestions': []}}
+        assert sse_payload(packet.split('data: ', 1)[1]) == request(server, '/api/approval-rules')[1] | {'suggestions': {'allowed': False, 'suggestions': []}}
         assert delete(path, {'X-Dokkaebi-Token': server.token}) == (200, {'ok': True})
         assert request(server, '/api/approval-rules')[1]['rules'] == []
         assert delete(path, {'X-Dokkaebi-Token': server.token})[0] == 404
@@ -1426,7 +1515,7 @@ def test_always_approval_forwards_and_broadcasts_shared_store(server):
     try:
         assert request(server, '/api/approve', {'id': 'pending', 'allow': True, 'scope': 'always'}) == (200, {'ok': True})
         assert calls == [('pending', True, 'always')]
-        body = json.loads(client.get(timeout=1).decode().split('data: ', 1)[1])
+        body = sse_payload(client.get(timeout=1).decode().split('data: ', 1)[1])
         assert body == {'ok': True, 'allowed': True, 'rules': rows, 'suggestions': {'allowed': False, 'suggestions': []}}
     finally:
         server.clients.discard(client)

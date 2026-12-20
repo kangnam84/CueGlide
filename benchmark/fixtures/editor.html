@@ -1,4 +1,4 @@
-<!doctype html><html lang="ko"><meta charset="utf-8"><title>도깨비 연습 editor</title><body><textarea id="doc" aria-label="문서"></textarea><button id="close" onclick="window.close()">닫기</button><script>doc.oninput=()=>window.onbeforeunload=e=>{e.preventDefault();e.returnValue=""};</script><p role="status" aria-label="사건 기록" id="fixture-events">[]</p><script>(() => {
+<!doctype html><html lang="ko"><meta charset="utf-8"><title>도깨비 연습 editor</title><body><textarea id="doc" aria-label="문서"></textarea><button id="close" onclick="window.close()">닫기</button><script>doc.oninput=()=>window.onbeforeunload=e=>{if(window.__hudEvidence)window.__hudEvidence.record({event:'beforeunload',ms:Date.now(),user_activation:navigator.userActivation?navigator.userActivation.hasBeenActive:null});e.preventDefault();e.returnValue=""};</script><p role="status" aria-label="사건 기록" id="fixture-events">[]</p><script>(() => {
       if (window.__hudEvidence) return;
       window.__hudEvidence={step:0, records:[]};
       const record=row=>{

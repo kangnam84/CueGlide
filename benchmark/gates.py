@@ -32,7 +32,7 @@ def evaluate(bundle):
             if extra.get('fixture_hashes', {}).get(ref) != digest:
                 problems.append(kind + ':fixture_hash_mismatch')
         expected = bundle.get('expected_' + kind)
-        actual = [case.get('id') for case in receipt.get('cases', []) if case.get('status')!='blocked']
+        actual = [case.get('id') for case in receipt.get('cases', []) if case.get('status') not in ('blocked','interfered')]
         if not expected or set(actual) != set(expected) or len(actual) != len(set(actual)):
             problems.append(kind + ':coverage_incomplete')
         if any(case.get('status') != 'pass' for case in receipt.get('cases', [])):

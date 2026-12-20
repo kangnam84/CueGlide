@@ -609,3 +609,74 @@ def test_vision_transport_policy_block_and_precancel(monkeypatch):
     event=threading.Event();event.set()
     with pytest.raises(m.ModelCancelled):model.vision([],cancel=event,emit=emit)
     assert len(events)==1
+
+@pytest.mark.parametrize('selected,chat,expected',[
+ ('test-server','claude-sonnet','test-server'),('auto','test-server','test-server'),
+ ('auto','claude-sonnet',None),('auto','codex-astra',None),
+ ('claude-sonnet','test-server','test-server'),('unknown','claude-sonnet',None),
+ ('gemini-hydrogen','claude-sonnet','gemini-hydrogen')])
+def test_resolve_independent_vision_model(monkeypatch,selected,chat,expected):
+    monkeypatch.setattr(m,'_request',lambda *a,**kw:pytest.fail('network discovery'))
+    config=settings(vision_model=selected)
+    getter=lambda _: 'fixture-key'
+    policy=Policy()
+    current=m.get(chat,policy=policy,settings=config,secret_getter=getter,session_id='session')
+    resolved=m.resolve_vision_model(config,chat_model=current)
+    assert (resolved.id if resolved else None)==expected
+    if resolved:
+        assert resolved.policy is policy and resolved.secret_getter is getter
+        assert resolved.session_id=='session'
+    assert current.id==chat and config['vision_model']==selected
+
+
+def test_vision_capability_filters_and_policy_override(monkeypatch):
+    config=settings(endpoints=[endpoint(enabled=False)])
+    assert not m.supports_vision('test-server',config)
+    assert not m.supports_vision('gemini-unknown',config)
+    assert not m.supports_vision('claude-opus',config)
+    assert m.resolve_vision_model(config,chat_model='test-server') is None
+    assert not m.supports_vision('test-server',settings(),Policy(endpoints_configured=True,endpoints=()))
+    monkeypatch.setattr(m,'_request',lambda *a,**kw:{'data':[{'id':'qwen-test'}]})
+    rows=m.vision_models(settings=settings())
+    assert {r.id for r in rows}=={'test-server','gemini-hydrogen'}
+    assert all(r.vision and r.enabled for r in rows)
+
+@pytest.mark.parametrize('name,override,expected',[
+ ('qwen-test',None,True),('qwen-test',False,False),
+ ('other-test',None,False),('other-test',True,True)])
+def test_model_vision_grounding_schema_contract(monkeypatch,name,override,expected):
+    from cueglide.hud.vision import GROUNDING_SYSTEM,GROUNDING_SCHEMA
+    sent=[]
+    def request(url,key,payload,*a):
+        sent.append(payload)
+        return {'choices':[{'message':{'content':'{"control_box":[],"visible_text":"","absent":true}'}}]}
+    monkeypatch.setattr(m,'_request',request)
+    model=m.get('test-server',settings=settings(endpoints=[endpoint(model=name)]))
+    messages=[{'role':'system','content':GROUNDING_SYSTEM},
+              {'role':'user','content':[{'type':'image_url','image_url':{'url':'data:image/png;base64,FAKE'}}]}]
+    reply=model.vision(messages,structured_grounding=override)
+    assert json.loads(reply)['absent'] is True
+    assert len(sent)==1
+    payload=sent[0]
+    assert payload['temperature']==0
+    assert ('response_format' in payload)==expected
+    if expected:
+        assert payload['response_format']=={'type':'json_schema','json_schema':{
+            'name':'box','strict':True,'schema':GROUNDING_SCHEMA}}
+        assert payload['max_tokens']==128
+    if name.startswith('qwen'):assert payload['chat_template_kwargs']['enable_thinking'] is False
+    sent.clear()
+    model.vision([{'role':'user','content':'Describe this screen.'}])
+    assert 'response_format' not in sent[0]  # look remains free-form
+
+
+def test_grounding_schema_failure_has_no_retry(monkeypatch):
+    from cueglide.hud.vision import GROUNDING_SYSTEM
+    calls=[]
+    def request(*args):
+        calls.append(1)
+        raise m.ModelError('Unsupported response format')
+    monkeypatch.setattr(m,'_request',request)
+    model=m.get('test-server',settings=settings())
+    with pytest.raises(m.ModelError):model.vision([{'role':'system','content':GROUNDING_SYSTEM}])
+    assert len(calls)==1

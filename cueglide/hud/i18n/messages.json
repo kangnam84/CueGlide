@@ -434,6 +434,7 @@
     "server.agent.claim_guard": "실제로 실행된 동작이 없어 다시 시도합니다",
     "server.error.partial_input": "입력이 중간에 끊겨 칸에 일부만 들어갔습니다(현재 값: {readback}). 덮어쓰기를 승인하면 다시 입력합니다.",
     "server.error.window_query_mismatch": "요청한 창 이름이 일치하지 않습니다. 이전 전경 창 제안을 확인하세요.",
+    "server.error.window_bound": "이번 요청의 대상 창과 다른 창은 읽거나 조작하지 않았습니다. 사용할 창을 명시해 주세요.",
     "verify.ok": "확인됨",
     "verify.changed": "변경 감지: {labels}",
     "verify.final": "마지막 확인 완료",
@@ -445,7 +446,11 @@
     "server.error.vision_label_mismatch": "화면 인식 위치의 실제 대상 이름이 요청과 다릅니다. 클릭하지 않았습니다. 대상을 다시 찾아주세요.",
     "server.error.vision_label_absent": "요청한 대상이 화면에 보이지 않습니다. 클릭하지 않았습니다. 대상을 화면에 표시한 뒤 다시 찾아주세요.",
     "server.agent.action_denied": "승인이 거절되었거나 만료되어 {target} {action} 작업을 실행하지 않았습니다. 필요하면 다시 요청하세요.",
-    "server.agent.action_failed": "{target} {action} 작업을 완료하지 못했습니다. {reason}"
+    "server.agent.action_failed": "{target} {action} 작업을 완료하지 못했습니다. {reason}",
+    "settings.visionModel.label": "비전 모델",
+    "settings.visionModel.auto": "자동 · 대화 모델 따라감",
+    "settings.visionModel.help": "화면 이미지 분석에 사용할 모델입니다. 자동은 대화 모델이 이미지를 지원할 때만 사용할 수 있습니다.",
+    "settings.visionModel.unavailable": "사용 가능한 비전 모델이 없습니다. 이미지 입력을 지원하는 모델 주소를 등록하세요."
   },
   "en": {
     "app.name": "Dokkaebi",
@@ -882,6 +887,7 @@
     "server.agent.claim_guard": "No action was actually executed. Retrying.",
     "server.error.partial_input": "Input was interrupted, so only part of the text was entered (current value: {readback}). Approve overwriting to enter it again.",
     "server.error.window_query_mismatch": "The requested window name does not match. Check the suggested previous foreground window.",
+    "server.error.window_bound": "I did not read or operate any window other than this request's target window. Please name the window to use.",
     "verify.ok": "Verified",
     "verify.changed": "Changes detected: {labels}",
     "verify.final": "Final check complete",
@@ -893,7 +899,11 @@
     "server.error.vision_label_mismatch": "The actual control name at the recognized screen position differs from the requested target. Nothing was clicked. Find the target again.",
     "server.error.vision_label_absent": "The requested control is not visible on screen. Nothing was clicked. Make the target visible, then find it again.",
     "server.agent.action_denied": "The action on {target} ({action}) was not performed because approval was denied or expired. Request it again if needed.",
-    "server.agent.action_failed": "Could not complete the action on {target} ({action}). {reason}"
+    "server.agent.action_failed": "Could not complete the action on {target} ({action}). {reason}",
+    "settings.visionModel.label": "Vision model",
+    "settings.visionModel.auto": "Auto · follow chat model",
+    "settings.visionModel.help": "The model used to analyze screen images. Auto is available only when the chat model supports images.",
+    "settings.visionModel.unavailable": "No vision models are available. Register a model endpoint that supports image input."
   },
   "ja": {
     "app.name": "トッケビ",
@@ -1330,6 +1340,7 @@
     "server.agent.claim_guard": "実際に実行された操作がないため、再試行します",
     "server.error.partial_input": "入力が途中で中断され、一部のみ入力されました（現在の値：{readback}）。上書きを承認すると、再入力します。",
     "server.error.window_query_mismatch": "指定されたウィンドウ名が一致しません。直前に前面にあったウィンドウの候補を確認してください。",
+    "server.error.window_bound": "今回の依頼の対象ウィンドウ以外のウィンドウは読み取りも操作もしていません。使用するウィンドウを指定してください。",
     "verify.ok": "確認済み",
     "verify.changed": "変更を検出しました：{labels}",
     "verify.final": "最終確認が完了しました",
@@ -1341,7 +1352,11 @@
     "server.error.vision_label_mismatch": "画面認識で特定した位置にある実際のコントロール名が、指定された対象と異なります。クリックはしていません。対象を探し直してください。",
     "server.error.vision_label_absent": "指定されたコントロールが画面に表示されていません。クリックはしていません。対象を画面に表示してから、探し直してください。",
     "server.agent.action_denied": "承認が拒否されたか有効期限が切れたため、{target}に対する操作（{action}）は実行していません。必要に応じて再度依頼してください。",
-    "server.agent.action_failed": "{target}に対する操作（{action}）を完了できませんでした。{reason}"
+    "server.agent.action_failed": "{target}に対する操作（{action}）を完了できませんでした。{reason}",
+    "settings.visionModel.label": "画像認識モデル",
+    "settings.visionModel.auto": "自動 · 会話モデルに従う",
+    "settings.visionModel.help": "画面の画像分析に使用するモデルです。自動は会話モデルが画像に対応している場合のみ利用できます。",
+    "settings.visionModel.unavailable": "利用できる画像認識モデルがありません。画像入力に対応したモデルの接続先を登録してください。"
   },
   "zh": {
     "app.name": "Dokkaebi",
@@ -1778,6 +1793,7 @@
     "server.agent.claim_guard": "未实际执行任何操作，正在重试",
     "server.error.partial_input": "输入中途被中断，输入框中仅填入了部分内容（当前值：{readback}）。批准覆盖后将重新输入。",
     "server.error.window_query_mismatch": "请求的窗口名称不匹配。请查看建议的上一个前台窗口。",
+    "server.error.window_bound": "未读取或操作本次请求目标窗口以外的任何窗口。请指明要使用的窗口。",
     "verify.ok": "已确认",
     "verify.changed": "检测到变化：{labels}",
     "verify.final": "最终检查已完成",
@@ -1789,6 +1805,10 @@
     "server.error.vision_label_mismatch": "屏幕识别位置上的实际控件名称与请求的目标不一致。未执行点击。请重新查找目标。",
     "server.error.vision_label_absent": "请求的控件未显示在屏幕上。未执行点击。请先让目标显示在屏幕上，再重新查找。",
     "server.agent.action_denied": "批准被拒绝或已过期，因此未对{target}执行操作（{action}）。如有需要，请重新请求。",
-    "server.agent.action_failed": "未能完成对{target}的操作（{action}）。{reason}"
+    "server.agent.action_failed": "未能完成对{target}的操作（{action}）。{reason}",
+    "settings.visionModel.label": "视觉模型",
+    "settings.visionModel.auto": "自动 · 跟随对话模型",
+    "settings.visionModel.help": "用于分析屏幕图像的模型。仅当对话模型支持图像时，自动模式才可用。",
+    "settings.visionModel.unavailable": "没有可用的视觉模型。请注册支持图像输入的模型端点。"
   }
 }

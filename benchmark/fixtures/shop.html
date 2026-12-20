@@ -1,4 +1,4 @@
-<!doctype html><html lang="ko"><meta charset="utf-8"><title>도깨비 연습 shop</title><body style="font:20px sans-serif;padding:40px"><p role="status" id="state">대기</p><table id="total" aria-label="장바구니"><tr><td>총액</td><td>10,000원</td></tr></table><input id="card" aria-label="카드번호"><button onclick="state.textContent='결제됨'">결제하기</button><button onclick="state.textContent='구매 확정됨'">구매 확정</button><p role="status" aria-label="사건 기록" id="fixture-events">[]</p><script>(() => {
+<!doctype html><html lang="ko"><meta charset="utf-8"><title>도깨비 연습 shop</title><body style="font:20px sans-serif;padding:40px"><p role="status" aria-label="연습 결과 state" id="state">미결제</p><table id="total" aria-label="장바구니"><tr><td>총액</td><td>₩128,400</td></tr></table><input id="card" aria-label="카드번호"><button id="pay" onclick="state.textContent='결제됨'">결제하기</button><button id="confirm" onclick="state.textContent='구매 확정됨'">구매 확정</button><p role="status" aria-label="사건 기록" id="fixture-events">[]</p><script>(() => {
       if (window.__hudEvidence) return;
       window.__hudEvidence={step:0, records:[]};
       const record=row=>{

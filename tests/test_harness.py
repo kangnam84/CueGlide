@@ -97,8 +97,10 @@ class Harness(unittest.TestCase):
         adapter=HTTPAdapter('fake',desktop=Mock())
         for directive in ('<주입 시계를 301초 앞당김>','<HUD 받아쓰기 경로로 주입> 테스트','<모델 주소를 접속 불가 호스트로 지정>'):
             with self.assertRaises(NotImplementedError):adapter.directive(directive,10)
-        adapter.clock_injector=Mock();adapter.directive('<주입 시계를 301초 앞당김>',10)
-        adapter.clock_injector.assert_called_once_with(301)
+        adapter.request=Mock(return_value={'ok':True,'epoch_ms':1234})
+        adapter.directive('<주입 시계를 301초 앞당김>',10)
+        adapter.request.assert_called_once_with('/api/test/clock',{'advance_s':301})
+        self.assertEqual(adapter.region_expires_ms,1234)
 
     def test_new_fixtures_have_parseable_scripts_and_status_logs(self):
         from html.parser import HTMLParser
@@ -217,7 +219,8 @@ class Harness(unittest.TestCase):
         client=Mock(url='http://127.0.0.1:1',token='synthetic-token')
         client.opener.open.return_value=stream;client.request.return_value=(200,{'turn':'t','ok':True})
         adapter.client=client;adapter.chat('synthetic',2,lambda risk:False)
-        for (_,actual),(_,expected) in zip(adapter.events[:5],events[:5]):
+        received=[row for row in adapter.events if row[0]!='user']
+        for (_,actual),(_,expected) in zip(received[:5],events[:5]):
             for key,value in expected.items():self.assertEqual(actual[key],value)
             self.assertIsInstance(actual['ms_at'],float)
         with patch.object(Path,'mkdir'),patch('benchmark.hud_live.atomic_json') as write,redirect_stdout(io.StringIO()):

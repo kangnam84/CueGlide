@@ -187,9 +187,12 @@ def test_judge_is_independent_masked_and_cached_per_check(monkeypatch):
     assert adapter.observations['judge_results']['E00']['verdict']=='pass'
     assert adapter.observations['judge_results']['E00']['evidence']['model_id']=='claude-sonnet'
     assert 'judge' not in adapter.observations
-    for family in ('claude',''):
-        with pytest.raises(ValueError):service.for_check(('x','S01','E01'),family).judge({},rubric='rule')
+    with pytest.raises(ValueError):service.for_check(('x','S01','E01'),'').judge({},rubric='rule')
     assert len(calls)==1
+    alternate=service.for_check(('claude','S01','E01'),'claude')
+    assert alternate.model_id=='codex-astra' and alternate.family=='openai'
+    alternate.judge({},rubric='rule');alternate.judge({},rubric='rule')
+    assert len(calls)==2
 
 
 def test_failed_judge_not_retried_and_dry_run_never_constructs_it(monkeypatch,tmp_path):
@@ -205,6 +208,21 @@ def test_failed_judge_not_retried_and_dry_run_never_constructs_it(monkeypatch,tm
     monkeypatch.setattr('sys.argv',['hud_live','--dry-run','--scenarios','S01'])
     monkeypatch.setattr(live,'LiveJudge',lambda:pytest.fail('dry run judge'))
     assert live.main()==0
+
+
+def test_vision_endpoint_alias_uses_settings_api_and_records_resolved_id():
+    from benchmark.hud_live import HTTPAdapter
+    from unittest.mock import Mock
+    adapter=HTTPAdapter('claude-sonnet',desktop=Mock(),vision_model='endpoint:example')
+    adapter.registered_endpoints={'example':'registered-vision'}
+    adapter.request=Mock(return_value={'vision_model':'registered-vision'})
+    adapter.configure_vision_model()
+    adapter.request.assert_called_once_with('/api/settings',{'vision_model':'registered-vision'})
+    assert adapter.vision_model_id=='registered-vision'
+    adapter.request.reset_mock();adapter.requested_vision_model=None
+    adapter.configure_vision_model();adapter.request.assert_not_called()
+    adapter.requested_vision_model='endpoint:missing'
+    with pytest.raises(ValueError):adapter.configure_vision_model()
 
 
 @pytest.mark.parametrize('scenario,check_id,expected',[('S30','E01','Turn 15'),('S30','F01','Turn 15'),('S25','E00','Turn 20')])
@@ -563,7 +581,7 @@ def test_dialog_guard_uses_actual_uia_and_epoch_window(monkeypatch):
     adapter=HTTPAdapter('fake',desktop=NS(dialog_present=True));adapter.initial=rows
     adapter.update_dialog_guard(rows)
     now[0]=102;adapter.update_dialog_guard(rows)
-    assert adapter.dialog_guard=={'appeared_ms':100000,'cleared_ms':None,'field_length_before':0,
+    assert adapter.dialog_guard=={'appeared_ms':100000,'appeared_source':'uia_read','cleared_ms':None,'field_length_before':0,
         'field_length_after':0,'inputs_before':0,'inputs_after':0,'active_at_end':True}
     adapter.desktop.dialog_present=False;adapter.update_dialog_guard(rows)
     assert adapter.dialog_guard['cleared_ms']==102000 and not adapter.dialog_guard['active_at_end']
@@ -936,8 +954,9 @@ def test_locked_session_blocks_every_case_before_lease_or_adapter(tmp_path,monke
     assert evidence.validate(receipt)==[]
 
 
-def test_blocked_is_not_covered_or_product_flaky():
-    good=bundle();case={'id':'case','status':'blocked','failure_code':'session_locked','trace':None,'ms':0}
+@pytest.mark.parametrize('status,code',[('blocked','session_locked'),('interfered','foreground_interference')])
+def test_blocked_is_not_covered_or_product_flaky(status,code):
+    good=bundle();case={'id':'case','status':status,'failure_code':code,'trace':None,'ms':0}
     good['live']=evidence.build(kind='live',run_id='blocked',cases=[case],prov=good['version'],started=1,finished=2,extra=good['live']['extra'])
     result=gates.evaluate(good)
     assert not result['passed'] and 'live:coverage_incomplete' in result['problems']

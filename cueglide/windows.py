@@ -614,9 +614,9 @@ def _observe(auto, window, target, point) -> str:
     return "클릭을 한 번 보냈지만 결과를 확인할 수 없습니다. 화면을 직접 확인하세요."
 
 
-def click(hwnd: int, target: Target, *, deadline: float | None = None) -> str:
+def click(hwnd: int, target: Target, *, deadline: float | None = None, dispatch=None) -> str:
     """Dispatch one left click after fresh hit tests before and after pointer motion."""
-    return _locked_dispatch(hwnd, target, deadline, send_click=True)
+    return _locked_dispatch(hwnd, target, deadline, send_click=True, dispatch=dispatch)
 
 
 def move(hwnd: int, target: Target, *, deadline: float) -> str:
@@ -626,7 +626,7 @@ def move(hwnd: int, target: Target, *, deadline: float) -> str:
     return _locked_dispatch(hwnd, target, deadline, send_click=False)
 
 
-def _locked_dispatch(hwnd, target, deadline, *, send_click):
+def _locked_dispatch(hwnd, target, deadline, *, send_click, dispatch=None):
     if not _CLICK_LOCK.acquire(blocking=False):
         raise RuntimeError(
             "이미 마우스 작업을 처리 중입니다. 화면에서 결과를 확인하세요."
@@ -636,12 +636,12 @@ def _locked_dispatch(hwnd, target, deadline, *, send_click):
         limit = time.monotonic() + _MAX_DISPATCH_SECONDS
         if deadline is not None:
             limit = min(limit, deadline)
-        return _dispatch(hwnd, target, limit, send_click=send_click)
+        return _dispatch(hwnd, target, limit, send_click=send_click, dispatch=dispatch)
     finally:
         _CLICK_LOCK.release()
 
 
-def _dispatch(hwnd, target, deadline, *, send_click):
+def _dispatch(hwnd, target, deadline, *, send_click, dispatch=None):
     import uiautomation as auto
 
     _check_time(deadline)
@@ -687,6 +687,7 @@ def _dispatch(hwnd, target, deadline, *, send_click):
                 # Pattern discovery may block or change focus. Revalidate before acting.
                 _validate(auto, window, target, point, (point.x, point.y))
                 _check_time(deadline)
+                if dispatch is not None: dispatch()
                 try:
                     result = action()
                     if result is False:
@@ -694,6 +695,7 @@ def _dispatch(hwnd, target, deadline, *, send_click):
                 except Exception as exc:
                     raise RuntimeError("기본 동작이 일부 실행됐을 수 있습니다. 재시도하지 말고 화면을 확인하세요.") from exc
                 return _observe(auto, window, target, point)
+        if dispatch is not None: dispatch()
         if user.SendInput(2, events, c.sizeof(_Input)) != 2:
             raise RuntimeError(
                 "입력이 일부만 전달됐을 수 있습니다. 화면과 마우스 상태를 확인하세요."
