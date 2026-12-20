@@ -28,6 +28,11 @@ class WindowsLayout(unittest.TestCase):
         self.app.memory.names.return_value = []
 
     def test_app(self):
+        self.root.update()
+        self.assertFalse(self.app.combo.winfo_ismapped())
+        self.assertFalse(self.app.move_button.winfo_ismapped())
+        self.assertTrue(self.app.welcome.winfo_ismapped())
+        self.app.show_tools()
         self.check_layout(
             self.root, self.app, ("combo", "entry", "list", "log", "move_button")
         )
@@ -40,6 +45,22 @@ class WindowsLayout(unittest.TestCase):
         self.check_layout(
             desk.window, desk, ("combo", "entry", "steps", "arm_btn", "log", "names")
         )
+
+    def test_sessions(self):
+        self.app.memory = self.app.sessions[0]
+        for name in ("첫째", "둘째", "셋째"):
+            if self.app.memory.history():
+                self.app.new_session()
+            self.app.memory.add("user", name)
+            self.app.transcript()
+        self.assertEqual(len(self.app.sessions), 3)
+        for session, name in zip(
+            self.app.sessions, ("셋째", "둘째", "첫째"), strict=True
+        ):
+            self.app.switch_session(session)
+            self.root.update()
+            self.assertEqual(self.app.log.get("1.0", "end").strip(), "나\n" + name)
+            self.assertFalse(self.app.welcome.winfo_ismapped())
 
     def test_approval(self):
         from cueglide.core import Target
@@ -100,7 +121,12 @@ class WindowsLayout(unittest.TestCase):
             pending = window.winfo_children()
             while pending:
                 child = pending.pop()
-                if child.winfo_toplevel() != window or child == view.confirm:
+                if child.winfo_toplevel() != window or child in (
+                    view.confirm,
+                    view.approve,
+                    view.stop,
+                    getattr(view, "welcome", None),
+                ):
                     continue
                 if child.winfo_class() in ("Button", "TButton"):
                     widgets.setdefault(child, child.cget("text"))

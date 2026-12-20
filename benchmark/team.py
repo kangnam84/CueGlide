@@ -62,6 +62,26 @@ def evidence(folder, version):
     """Require successful real Windows and model runs for this exact clean tree."""
     if not version.get("head") or version.get("dirty") is not False:
         raise ValueError("Commit the reviewed changes before final verification")
+    interaction = None
+    for path in sorted(folder.glob("interaction-*.json")):
+        data = json.loads(path.read_bytes())
+        if data.get("head") == version["head"] and data.get("dirty") is False:
+            interaction = (
+                path.name
+                if all(
+                    data.get(k) is True
+                    for k in (
+                        "passed",
+                        "keyboard_chat",
+                        "browser",
+                        "voice",
+                        "audio_requested",
+                    )
+                )
+                else None
+            )
+    if not interaction:
+        raise ValueError("Missing successful interaction --voice on current HEAD")
     live = None
     journey = None
     for path in sorted(folder.glob("journey-*.json")):
@@ -89,6 +109,7 @@ def evidence(folder, version):
     if not live or not journey or not models or not all(models.values()):
         raise ValueError("Missing or failed live or model verification on current HEAD")
     return {
+        "interaction": interaction,
         "live": live,
         "journey": journey,
         "models": list(models.values()),

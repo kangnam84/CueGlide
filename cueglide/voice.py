@@ -49,7 +49,7 @@ def _api():
 
 def _check(entry, user):
     if (
-        not isinstance(entry, (tk.Entry, ttk.Entry))
+        not isinstance(entry, (tk.Entry, ttk.Entry, tk.Text))
         or not entry.winfo_viewable()
         or str(entry.cget("state")) != "normal"
         or entry.focus_get() is not entry

@@ -40,6 +40,12 @@ class ConversationTests(unittest.TestCase):
             self.assertIn("조작하지 않았습니다", result)
             self.assertIn("직접", result)
 
+    def test_false_denial(self):
+        self.complete.return_value = (
+            "저는 화면을 제어하거나 앱을 실행할 수 없어서 직접 열어드릴 수는 없습니다."
+        )
+        self.assertIn("크롬 열어줘", reply(self.server, [], "어떤 앱을 열 수 있어?"))
+
     def test_replan(self):
         history = [
             {"role": "user", "content": "설정을 열고 알림을 꺼 줘"},

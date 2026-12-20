@@ -50,16 +50,18 @@ class RedPanel(unittest.TestCase):
         tk = SimpleNamespace(
             StringVar=Variable,
             Button=Mock(side_effect=lambda *a, **kw: Mock()),
-            Listbox=Mock(return_value=ListBox()),
+            Listbox=Mock(side_effect=lambda *a, **kw: ListBox()),
             Label=Mock(),
             Entry=Mock(),
             Text=Mock(),
             Frame=Mock(),
+            Canvas=Mock(),
         )
         self.enterContext(
             patch("cueglide.surface.shell", return_value=(Mock(), Mock()))
         )
         self.enterContext(patch("cueglide.surface.tk", tk))
+        self.enterContext(patch.object(panel, "make_entry", return_value=Mock()))
         self.root = Mock()
         self.timers = {}
         self.root.after.side_effect = self.schedule
@@ -180,6 +182,59 @@ class RedPanel(unittest.TestCase):
             self.desktop.move.assert_not_called()
             self.desktop.click.assert_not_called()
             self.selector.assert_not_called()
+
+    def test_browser_requires_current_single_approval(self):
+        with patch("cueglide.launch.open_browser", return_value=10) as op:
+            self.app.query.set("크롬 열어줘")
+            self.app.chat()
+            op.assert_not_called()
+            self.consent.assert_not_called()
+            self.app.query.set("취소")
+            self.app.launch_once()
+            self.app.query.set("엣지 실행해줘")
+            self.app.chat()
+            self.tick(15000)
+            self.app.launch_once()
+            op.assert_not_called()
+            self.app.query.set("크롬 열어줘")
+            self.app.chat()
+            self.app.launch_once()
+            self.app.launch_once()
+            op.assert_called_once_with("chrome")
+
+    def test_server_changed_and_no_chat_modal(self):
+        with (
+            patch("cueglide.chat.planner.endpoint", return_value=object()),
+            patch.object(self.app, "run") as run,
+        ):
+            self.app.query.set("도와주세요")
+            self.app.chat()
+            run.assert_not_called()
+            self.consent.assert_not_called()
+            self.assertIn("바뀌어", self.app.status.get())
+
+    def test_chat_typing_next_draft_and_explicit_stop(self):
+        from cueglide.guidance import Guidance
+
+        with (
+            patch("cueglide.chat.planner.endpoint", return_value=self.app.endpoint),
+            patch.object(self.app, "run") as run,
+        ):
+            self.app.query.set("첫 질문")
+            self.app.chat()
+            self.assertEqual(self.app.memory.history()[0]["content"], "첫 질문")
+            token = self.app.epoch
+            self.app.query.set("다음 질문")
+            self.assertEqual(token, self.app.epoch)
+            self.app.stop_chat()
+            run.call_args.args[2](Guidance("답변", []))
+            self.assertEqual(self.app.query.get(), "다음 질문")
+            self.assertEqual(self.app.memory.history()[-1]["content"], "답변")
+            self.consent.assert_not_called()
+            self.app.chat()
+            self.app.cancel()
+            self.assertFalse(self.app.waiting)
+            self.assertNotEqual(self.app.epoch, token)
 
     def test_stop_before_snapshot_or_consent(self):
         for query in ("네", "취소", "승인", "모양하지 마"):

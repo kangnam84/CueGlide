@@ -6,6 +6,7 @@ from tkinter import messagebox, simpledialog, ttk
 
 from . import windows
 from .chat import Chat
+from .composer import make_entry
 from .core import Pending
 from .guidance import Guidance
 from .memory import Memory
@@ -47,7 +48,7 @@ class Desk(Chat):
         win.protocol("WM_DELETE_WINDOW", self.close)
         win.bind("<Escape>", lambda _: self.cancel())
 
-        caption(rail, "저장한 입력", 14, WHITE, True).pack(fill="x", pady=(0, 10))
+        caption(rail, "저장한 입력", 14, INK, True).pack(fill="x", pady=(0, 10))
         self.names = ttk.Combobox(rail, state="readonly", width=1, font=(FONT, -14))
         self.names.pack(fill="x", pady=(0, 10))
         for title, action in (
@@ -150,26 +151,14 @@ class Desk(Chat):
         scrollable(listing, self.steps)
 
         composer = card(3)
-        caption(composer, "작업 또는 질문", 16, INK, True).pack(fill="x")
         self.text = tk.StringVar()
-        self.entry = tk.Entry(
-            composer,
-            textvariable=self.text,
-            bg=BG,
-            fg=INK,
-            insertbackground=BLUE,
-            relief="flat",
-            font=(FONT, -16),
-            highlightthickness=1,
-            highlightbackground=BORDER,
-            highlightcolor=BLUE,
-        )
-        self.entry.pack(fill="x", ipady=6, pady=7)
-        self.entry.bind(
-            "<Return>", lambda _: self.status.set("계획 확인 또는 대화를 선택하세요.")
-        )
-        self.text.trace_add("write", lambda *_: self.cancel())
+        self.entry = make_entry(composer, self.text, self.chat)
+        self.entry.pack(fill="x", pady=5)
+        self.text.trace_add("write", lambda *_: None if self.waiting else self.cancel())
         controls = bar(composer)
+        caption(composer, self.bind_chat(controls), 12, MUTED).pack(
+            fill="x", pady=(4, 0)
+        )
         button(controls, "계획 확인", self.plan, "primary").pack(side="left")
         button(controls, "음성 입력", self.dictate).pack(side="left", padx=(6, 0))
         button(controls, "대화", self.chat).pack(side="left", padx=6)
@@ -192,6 +181,7 @@ class Desk(Chat):
         self.reload_names()
 
     def invalidate(self):
+        self.stop_chat()
         self.epoch += 1
         self.app.ring.hide()
         self.pending.clear()

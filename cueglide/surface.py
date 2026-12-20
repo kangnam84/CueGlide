@@ -4,11 +4,11 @@ import tkinter as tk
 from tkinter import ttk
 
 FONT = "Malgun Gothic"
-NAV = "#10274C"
+NAV = "#F1F5FC"
 BLUE = "#165BD8"
 INK = "#102648"
 MUTED = "#4B617F"
-BG = "#F2F6FC"
+BG = "#FFFFFF"
 WHITE = "#FFFFFF"
 BORDER = "#D4DFEE"
 PALE = "#E7F0FF"
@@ -67,7 +67,9 @@ def button(parent, text, command, kind="plain"):
 
 
 def mark(parent):
-    icon = tk.Canvas(parent, width=38, height=38, bg=NAV, highlightthickness=0)
+    icon = tk.Canvas(
+        parent, width=38, height=38, bg=parent.cget("bg"), highlightthickness=0
+    )
     icon.pack(side="left", padx=(0, 10))
     icon.create_polygon(
         3, 3, 13, 9, 25, 9, 35, 3, 35, 22, 30, 30, 19, 36, 8, 30, 3, 22, fill="#65B7FF"
@@ -91,17 +93,17 @@ def shell(win, title, switch, refresh):
     brand = tk.Frame(nav, bg=NAV)
     brand.pack(fill="x", padx=20, pady=(25, 30))
     mark(brand)
-    caption(brand, "도깨비", 23, WHITE, True).pack(side="left")
-    caption(nav, "작업 공간", 12, "#A2B8D9", True).pack(fill="x", padx=24, pady=(0, 8))
-    for name, symbol in [("화면 안내", "◎"), ("작업과 대화", "☰")]:
+    caption(brand, "도깨비", 22, INK, True).pack(side="left")
+    caption(nav, "작업 공간", 12, MUTED, True).pack(fill="x", padx=24, pady=(0, 8))
+    for name, symbol in [("대화", "◎"), ("작업과 대화", "☰")]:
         selected = title == name
         tk.Button(
             nav,
             text=f"{symbol}    {name}",
             command=(lambda: None) if selected else switch,
             anchor="w",
-            bg=BLUE if selected else NAV,
-            fg=WHITE if selected else "#D0E0FB",
+            bg="#DCE9FF" if selected else NAV,
+            fg=BLUE if selected else INK,
             activebackground="#244779",
             activeforeground=WHITE,
             bd=0,
@@ -112,8 +114,8 @@ def shell(win, title, switch, refresh):
             takefocus=not selected,
             cursor="arrow" if selected else "hand2",
         ).pack(fill="x", padx=12, pady=2)
-    tk.Frame(nav, bg="#2A446B", height=1).pack(fill="x", padx=20, pady=20)
-    caption(nav, "Esc    작업 취소", 13, "#C6D9F5").pack(
+    tk.Frame(nav, bg=BORDER, height=1).pack(fill="x", padx=20, pady=20)
+    caption(nav, "Esc    작업 취소", 13, MUTED).pack(
         side="bottom", fill="x", padx=22, pady=23
     )
     rail = tk.Frame(nav, bg=NAV)

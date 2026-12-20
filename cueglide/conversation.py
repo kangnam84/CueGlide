@@ -6,7 +6,7 @@ import unicodedata
 from . import planner, tasks
 
 _CHAT = (
-    "한국어로 간결하게 답하세요. 도구 사용과 화면 조작은 불가능합니다. "
+    "도깨비의 대화 도우미로 한국어로 간결하게 답하세요. 패널은 위치 찾기, 마우스 이동, 승인 후 1회 클릭을 지원합니다. 크롬 열어줘 또는 엣지 열어줘 입력 후 별도 승인하면 해당 브라우저를 열 수 있습니다. 다른 앱의 신규 실행은 지원하지 않습니다. "
     "화면을 보거나 작업을 완료했다고 말하지 마세요. "
     "불확실하면 확인할 항목과 사용자가 직접 할 수 있는 방법을 안내하세요."
 )
@@ -110,6 +110,8 @@ def reply(
         if tasks.parse(answer) != expected or _CLAIM.search(compact):
             raise ValueError(_UNCLEAR)
         return answer
+    if re.search(r"(?:화면|마우스|앱).{0,40}(?:할수없|불가능|못합)", compact):
+        return "도깨비에서 ‘크롬 열어줘’ 또는 ‘엣지 열어줘’를 입력하고 승인하면 브라우저를 열 수 있습니다. 이미 열린 창은 마우스 안내에서 위치를 찾고 이동하거나 승인 후 한 번 클릭할 수 있습니다."
     if not re.search("[가-힣]", answer) or _CLAIM.search(compact):
         return _FALLBACK
     return answer

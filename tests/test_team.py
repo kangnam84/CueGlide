@@ -71,6 +71,26 @@ class TeamGate(unittest.TestCase):
             (folder / "journey-1.json").write_text(
                 json.dumps(current | {"passed": True, "context": True, "plan": True})
             )
+            interaction = current | {
+                "passed": True,
+                "keyboard_chat": True,
+                "browser": True,
+                "voice": True,
+                "audio_requested": True,
+            }
+            for key in (
+                "passed",
+                "keyboard_chat",
+                "browser",
+                "voice",
+                "audio_requested",
+            ):
+                (folder / "interaction-1.json").write_text(
+                    json.dumps(interaction | {key: False})
+                )
+                with self.assertRaises(ValueError):
+                    evidence(folder, current)
+            (folder / "interaction-2.json").write_text(json.dumps(interaction))
             self.assertEqual(evidence(folder, current)["live"], "run-1.json")
             for change in ({"dirty": True}, {"head": "b"}):
                 with self.assertRaises(ValueError):

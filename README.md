@@ -33,7 +33,9 @@ py -3 -m venv .venv
 
 To try your own app, leave it visible, choose **창 목록 새로고침**, pick its window, and enter a whole button name or supported alias. **위치 찾기** with an empty field lists accessible controls. Select a row to highlight it. Duplicate labels stay separate.
 
-Use **대화 보내기** for chat. **음성 입력** requests Windows dictation (Win+H) after consent. Speech may be sent to Microsoft. Stop dictation and review the text before sending. **마우스 이동** moves the pointer to the previewed control without clicking. Hover may open menus. Search again to prepare a separate click.
+Press **Enter** to send your message and up to eight prior messages to the configured endpoint without a modal prompt. Shift+Enter inserts a newline. Open **마우스 안내** for on-screen guidance. Type **크롬 열어줘** or **엣지 열어줘** and approve the browser action separately within 15 seconds. Only a verified foreground browser counts as success.
+
+With the optional voice dependencies and DOKKAEBI_VOICE_MODEL set to a local multilingual faster-whisper directory, **음성 입력** captures six seconds into an editable draft. Otherwise it requests Windows dictation (Win+H) after consent. Speech may be sent to Microsoft. Stop dictation and review the text before sending. **마우스 이동** moves the pointer to the previewed control without clicking. Hover may open menus. Search again to prepare a separate click.
 
 ## Task desk
 

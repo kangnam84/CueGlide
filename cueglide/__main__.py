@@ -10,6 +10,7 @@ from tkinter import ttk
 
 from . import planner, windows
 from .chat import Chat
+from .composer import make_entry
 from .core import Pending
 from .dokkaebi import blocked
 from .guidance import ERROR, Guidance, guide
@@ -78,73 +79,78 @@ class App(Chat):
         self.memory = Memory()
         self.route = getattr(ask, "route", lambda _, operation: operation())
         self.move_deadline = None
-        body, rail = shell(root, "화면 안내", self.workspace, self.refresh)
-        caption(rail, "처음 사용하시나요?", 14, WHITE, True).pack(fill="x")
-        caption(
-            rail, "연습 창에서 안전하게\n위치 표시를 체험하세요.", 13, "#C6D9F5"
-        ).pack(fill="x", pady=(7, 14))
-        button(rail, "연습 시작", self.practice).pack(fill="x")
+        body, rail = shell(root, "대화", self.workspace, self.refresh)
+        self.sessions = [self.memory]
+        button(rail, "＋  새 대화", self.new_session, "primary").pack(fill="x")
+        caption(rail, "최근 대화", 13, MUTED, True).pack(fill="x", pady=(22, 8))
+        self.recent = tk.Listbox(
+            rail,
+            bg=rail.cget("bg"),
+            fg=INK,
+            bd=0,
+            highlightthickness=0,
+            selectbackground="#DCE9FF",
+            selectforeground=BLUE,
+            activestyle="none",
+            font=(FONT, -14),
+            exportselection=False,
+            height=4,
+        )
+        self.recent.pack(fill="both", expand=True)
+        self.recent.bind("<<ListboxSelect>>", self.select_session)
+        button(rail, "연습 시작", self.practice).pack(fill="x", pady=12)
         caption(
             rail,
             "OpenUltron 연결" if ask is not guide else "독립 실행",
             13,
-            "#A2CFFF",
+            BLUE,
             True,
-        ).pack(side="bottom", fill="x")
+        ).pack(fill="x")
 
-        top = tk.Frame(body, bg=body.cget("bg"))
-        top.pack(fill="x", pady=(0, 12))
-        caption(top, "대상 창", 14, INK, True).pack(side="left", padx=(0, 14))
+        self.tools = False
+        self.top = top = tk.Frame(body, bg=body.cget("bg"))
+        caption(top, "대상 창", 14, INK, True).pack(side="left", padx=(0, 12))
         self.combo = ttk.Combobox(top, state="readonly", font=(FONT, -15))
         self.combo.pack(fill="x", ipady=2, expand=True)
         self.combo.bind("<<ComboboxSelected>>", lambda _: self.reset())
 
-        box = tk.Frame(
+        self.footer = tk.Label(body, bg=body.cget("bg"), fg=MUTED, font=(FONT, -12))
+        self.footer.pack(side="bottom", fill="x", pady=(8, 0))
+        self.box = box = tk.Frame(
             body,
             bg=WHITE,
-            highlightbackground=BORDER,
+            highlightbackground="#AFC9F5",
             highlightthickness=1,
-            padx=15,
-            pady=12,
+            padx=16,
+            pady=11,
         )
-        box.pack(side="bottom", fill="x", pady=(0, 0))
+        box.pack(side="bottom", fill="x", padx=8)
         search = tk.Frame(box, bg=WHITE)
-        search.pack(side="bottom", fill="x", pady=(10, 0))
-        button(search, "음성 입력", self.dictate).pack(side="left")
-        button(search, "위치 찾기", lambda: self.find(False)).pack(side="left", padx=8)
-        button(search, "모델로 찾기", lambda: self.find(True), "quiet").pack(
-            side="left"
-        )
-        button(search, "대화 보내기", self.chat, "primary").pack(side="right")
-        field = tk.Frame(
-            box,
-            bg=WHITE,
-            highlightthickness=1,
-            highlightbackground=BORDER,
-            highlightcolor=BLUE,
-        )
-        field.pack(fill="both", expand=True)
-        self.entry = tk.Entry(
-            field,
-            textvariable=self.query,
-            bg=WHITE,
-            fg=INK,
-            insertbackground=BLUE,
-            font=(FONT, -16),
-            relief="flat",
-        )
-        self.entry.pack(fill="both", expand=True, padx=10, ipady=8)
-        self.hint = caption(
-            self.entry, "질문을 입력하거나 화면에서 찾을 항목을 적어 주세요", 15, MUTED
-        )
+        search.pack(side="bottom", fill="x", pady=(6, 0))
+        self.mic = button(search, "음성 입력", self.dictate)
+        self.mic.pack(side="left")
+        self.toggle = button(search, "마우스 안내", self.toggle_tools, "quiet")
+        self.toggle.pack(side="left", padx=6)
+        button(search, "전송  ↑", self.chat, "primary").pack(side="right")
+        self.footer.configure(text=self.bind_chat(search))
+        self.entry = make_entry(box, self.query, self.chat)
+        self.entry.pack(fill="both", expand=True)
+        self.hint = caption(self.entry, "도깨비에게 메시지 보내기", 16, MUTED)
         self.hint.bind("<Button-1>", lambda _: self.entry.focus_set())
-        self.entry.bind("<FocusIn>", lambda _: self.hint.place_forget())
-        self.entry.bind("<FocusOut>", lambda _: self.placeholder())
-        self.entry.bind(
-            "<Return>",
-            lambda e: self.status.set("대화 보내기 또는 위치 찾기를 선택하세요."),
+        self.entry.bind("<FocusIn>", lambda _: self.hint.place_forget(), add="+")
+        self.entry.bind("<FocusOut>", lambda _: self.placeholder(), add="+")
+        self.query.trace_add("write", lambda *_: None if self.waiting else self.reset())
+        self.notice = tk.Label(
+            body,
+            textvariable=self.status,
+            bg=body.cget("bg"),
+            fg="#315895",
+            font=(FONT, -13),
+            wraplength=640,
+            justify="left",
+            height=2,
         )
-        self.query.trace_add("write", lambda *_: self.reset())
+        self.notice.pack(side="bottom", fill="x", pady=4)
         area = tk.Frame(
             body,
             bg=WHITE,
@@ -153,19 +159,11 @@ class App(Chat):
             padx=19,
             pady=14,
         )
-        area.pack(side="bottom", fill="x", pady=(10, 10))
-        chat = tk.Frame(
-            body,
-            bg=WHITE,
-            highlightbackground=BORDER,
-            highlightthickness=1,
-            padx=16,
-            pady=6,
-        )
-        chat.pack(fill="both", expand=True)
+        self.area = area
+        self.chatbox = chat = tk.Frame(body, bg=WHITE)
+        chat.pack(fill="both", expand=True, padx=8)
         head = tk.Frame(chat, bg=WHITE)
         head.pack(fill="x")
-        caption(head, "대화", 17, INK, True).pack(side="left")
         button(head, "대화 지우기", self.clear, "quiet").pack(side="right")
         self.log = tk.Text(
             chat,
@@ -180,10 +178,36 @@ class App(Chat):
         )
         history = ttk.Scrollbar(chat, command=self.log.yview)
         self.log.configure(yscrollcommand=history.set)
-        history.pack(side="right", fill="y")
+        self.scroll = history
         self.log.pack(fill="both", expand=True)
+        self.welcome = welcome = tk.Frame(chat, bg=WHITE)
+        from .surface import mark
+
+        emblem = tk.Frame(welcome, bg=WHITE)
+        emblem.pack(pady=10)
+        mark(emblem)
+        caption(welcome, "무엇을 도와드릴까요?", 28, INK, True).pack(pady=(0, 8))
+        caption(
+            welcome, "질문하거나, 화면에서 찾을 항목을 알려 주세요.", 15, MUTED
+        ).pack()
+        quick = tk.Frame(welcome, bg=WHITE)
+        quick.pack(pady=24)
+        button(quick, "크롬 열어줘", lambda: self.example("크롬 열어줘")).pack(
+            side="left", padx=5
+        )
+        button(quick, "화면에서 찾기", self.toggle_tools).pack(side="left", padx=5)
+        button(quick, "작업 계획", self.workspace).pack(side="left", padx=5)
         self.transcript()
-        caption(area, "마우스 안내", 16, INK, True).pack(fill="x")
+        heading = tk.Frame(area, bg=WHITE)
+        heading.pack(fill="x")
+        caption(heading, "마우스 안내", 16, INK, True).pack(side="left")
+        button(heading, "모델로 찾기", lambda: self.find(True), "quiet").pack(
+            side="right"
+        )
+        button(heading, "위치 찾기", lambda: self.find(False), "primary").pack(
+            side="right"
+        )
+
         actions = tk.Frame(area, bg=WHITE)
         actions.pack(side="bottom", fill="x", pady=(12, 0))
         self.move_button = button(actions, "마우스 이동", self.move)
@@ -196,18 +220,6 @@ class App(Chat):
         self.confirm = button(actions, "1회 클릭", self.act, "danger")
         self.confirm.configure(takefocus=False)
         self.confirm.bind("<Key>", lambda _: "break")
-        tk.Label(
-            area,
-            textvariable=self.status,
-            fg="#164997",
-            bg="#EDF5FF",
-            font=(FONT, -14),
-            anchor="w",
-            justify="left",
-            wraplength=610,
-            height=2,
-            padx=14,
-        ).pack(side="bottom", fill="x")
         results = tk.Frame(area, bg=WHITE)
         results.pack(fill="both", expand=True, pady=10)
         self.list = tk.Listbox(
@@ -236,6 +248,72 @@ class App(Chat):
         )
         self.list.bind("<<ListboxSelect>>", lambda e: self.preview(False))
         self.refresh()
+        self.status.set("")
+
+    def example(self, text):
+        self.query.set(text)
+        self.entry.focus_set()
+
+    def update_sessions(self):
+        self.recent.delete(0, "end")
+        for memory in self.sessions:
+            items = memory.history()
+            self.recent.insert(
+                "end", brief(items[0]["content"], 11) if items else "새 대화"
+            )
+        if self.memory in self.sessions:
+            self.recent.selection_set(self.sessions.index(self.memory))
+        if not self.memory.history() and not self.tools:
+            self.scroll.pack_forget()
+            self.welcome.place(relx=0.5, rely=0.52, anchor="center")
+        else:
+            if not self.scroll.winfo_manager():
+                self.scroll.pack(before=self.log, side="right", fill="y")
+            self.welcome.place_forget()
+
+    def new_session(self):
+        if self.memory.history():
+            self.sessions.insert(0, Memory())
+        self.switch_session(self.sessions[0])
+
+    def select_session(self, _):
+        selection = self.recent.curselection()
+        if selection:
+            memory = self.sessions[selection[0]]
+            if memory is not self.memory:
+                self.switch_session(memory)
+
+    def switch_session(self, memory):
+        self.reset()
+        self.memory = memory
+        self.query.set("")
+        if self.tools:
+            self.toggle_tools()
+        self.transcript()
+        self.status.set("")
+        self.entry.focus_set()
+
+    def toggle_tools(self):
+        self.reset()
+        if self.tools:
+            self.tools = False
+            self.top.pack_forget()
+            self.area.pack_forget()
+            self.toggle.configure(text="마우스 안내")
+            self.update_sessions()
+            self.status.set("")
+        else:
+            self.show_tools()
+            self.refresh()
+
+    def show_tools(self):
+        if self.tools:
+            return
+        self.tools = True
+        self.welcome.place_forget()
+        self.top.pack(before=self.chatbox, fill="x", pady=(0, 6))
+        self.area.pack(before=self.chatbox, side="bottom", fill="x", pady=4)
+        self.toggle.configure(text="안내 닫기")
 
     def placeholder(self):
         if self.query.get() or self.root.focus_get() == self.entry:
@@ -270,6 +348,7 @@ class App(Chat):
     def _disarm(self):
         self.move_deadline = None
         self.move_button.configure(state="disabled")
+        self.stop_chat()
         self.epoch += 1
         self.ring.hide()
         self.pending.clear()
@@ -278,7 +357,7 @@ class App(Chat):
         if self.timer:
             self.root.after_cancel(self.timer)
             self.timer = None
-        self.status.set("질문은 대화 보내기, 화면 안내는 위치 찾기를 누르세요.")
+        self.status.set("위치 찾기는 클릭 없이 표시만 합니다." if self.tools else "")
 
     def reset(self):
         self._disarm()
@@ -290,7 +369,7 @@ class App(Chat):
 
     def cancel(self):
         self.reset()
-        self.status.set("취소했습니다. 새 위치를 확인하려면 찾기를 눌러 주세요.")
+        self.status.set("취소했습니다. 다시 입력해 주세요.")
 
     def workspace(self):
         from .desk import Desk
@@ -300,6 +379,7 @@ class App(Chat):
         self.root.withdraw()
 
     def practice(self):
+        self.show_tools()
         self.reset()
         epoch = self.epoch
         if not any(title == "CueGlide Practice" for _, title in windows.list_windows()):
@@ -325,6 +405,7 @@ class App(Chat):
         self.status.set("처음이라면 왼쪽의 연습 시작을 눌러 보세요.")
 
     def find(self, ai):
+        self.show_tools()
         self.reset()
         epoch = self.epoch
         index = self.combo.current()
@@ -425,6 +506,7 @@ class App(Chat):
         receive()
 
     def preview(self, arm):
+        self.show_tools()
         self._disarm()
         if not self.list.curselection():
             self.status.set("찾기를 누르고 목록에서 항목 하나를 선택하세요.")
