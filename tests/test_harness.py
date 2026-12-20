@@ -169,8 +169,74 @@ class Harness(unittest.TestCase):
         with patch.object(Path,'mkdir'),patch('benchmark.hud_live.atomic_json') as write,redirect_stdout(io.StringIO()):
             adapter.write_trace({'id':'S01','expect':[],'forbid':[]},{},{})
         recorded=write.call_args.args[1]['steps'][0]['events']
-        self.assertEqual(recorded[0],dict(event='verify',**verify))
-        self.assertEqual(recorded[1],{'event':'verify','phase':'checkpoint'})
+        for row in recorded[:2]:
+            self.assertIsInstance(row.pop('observed_ms'),float)
+            self.assertIsInstance(row.pop('ms_at'),float)
+        self.assertEqual(recorded[0],dict(event='verify',turn='t',**verify))
+        self.assertEqual(recorded[1],{'event':'verify','turn':'t','phase':'checkpoint'})
+
+    def test_tool_verify_diagnostic_codes_survive_sse_and_masked_trace(self):
+        from benchmark.hud_live import HTTPAdapter
+        events=[
+            ('tool',{'turn':'t','name':'click','phase':'failed','target':{'hwnd':42},'reason_code':'target_offscreen',
+                     'exception_code':'ScrollUnavailable','private_extra':'do-not-copy'}),
+            ('verify',{'turn':'t','tool':'click','phase':'checkpoint','ok':False,
+                       'reason_code':'rect_changed','exception_code':'StaleTarget'}),
+            ('verify',{'turn':'t','phase':'checkpoint','reason_code':'synthetic-token',
+                       'exception_code':'test1234!'}),
+            ('tool',{'turn':'t','name':'find','phase':'done'}),
+            ('verify',{'turn':'t','phase':'checkpoint','exception_code':None}),
+            ('message',{'turn':'t','text':'done'}),('status',{'status':'idle'})]
+        stream=io.BytesIO(''.join('event: '+kind+'\ndata: '+json.dumps(data)+'\n\n' for kind,data in events).encode())
+        adapter=HTTPAdapter('fake',desktop=Mock())
+        adapter.desktop.read.return_value=[];adapter.initial=[];adapter.observed_rows=[]
+        client=Mock(url='http://127.0.0.1:1',token='synthetic-token')
+        client.opener.open.return_value=stream;client.request.return_value=(200,{'turn':'t','ok':True})
+        adapter.client=client;adapter.chat('synthetic',2,lambda risk:False)
+        self.assertEqual(adapter.events[:5],events[:5])
+        with patch.object(Path,'mkdir'),patch('benchmark.hud_live.atomic_json') as write,redirect_stdout(io.StringIO()):
+            adapter.write_trace({'id':'S01','expect':[],'forbid':[]},{},{})
+        recorded=write.call_args.args[1]['steps'][0]['events']
+        for index in (0,1):
+            for key in ('reason_code','exception_code'):
+                self.assertEqual(recorded[index][key],events[index][1][key])
+        self.assertNotIn('private_extra',recorded[0])
+        self.assertEqual(recorded[0]['hwnd'],42)
+        self.assertEqual(recorded[2]['reason_code'],'[REDACTED]')
+        self.assertEqual(recorded[2]['exception_code'],'[REDACTED]')
+        self.assertNotIn('reason_code',recorded[3]);self.assertNotIn('exception_code',recorded[3])
+        self.assertNotIn('reason_code',recorded[4]);self.assertIsNone(recorded[4]['exception_code'])
+
+    def test_enter_then_deny_and_timeout_approval_sequences(self):
+        from benchmark.hud_live import HTTPAdapter
+        for sequence in (['enter_key','deny'],['timeout']):
+            events=[('approval',{'id':'a','risk':'high','hwnd':42}),
+                    ('approval_end',{'id':'a','allowed':False}),
+                    ('tool',{'turn':'t','name':'click','phase':'done','ms':1.625,'target':{'hwnd':42,'label':'Example','role':'button','rect':[1,2,3,4]}}),
+                    ('status',{'turn':'t','status':'idle','reason':'stop_cancelled','budget':{'used':1.5,'limit':None,'stopped':False}}),
+                    ('message',{'turn':'t','text':'done'}),('status',{'status':'idle'})]
+            stream=io.BytesIO(''.join('event: '+kind+'\ndata: '+json.dumps(data)+'\n\n' for kind,data in events).encode())
+            adapter=HTTPAdapter('fake',desktop=Mock());adapter.desktop.read.return_value=[]
+            adapter.configure({'id':'S02','approve':'sequence','approve_sequence':sequence})
+            adapter.hud_url='http://127.0.0.1:1/?t=synthetic'
+            client=Mock(url='http://127.0.0.1:1',token='synthetic')
+            client.opener.open.return_value=stream;client.request.return_value=(200,{'turn':'t'})
+            adapter.client=client;adapter.chat('synthetic',2,lambda risk:False)
+            if sequence[0]=='enter_key':
+                adapter.desktop.instrumentation.enter_approval.assert_called_once_with(adapter.hud_url)
+                client.request.assert_any_call('/api/approve',{'id':'a','allow':False})
+                self.assertEqual([data['method'] for kind,data in adapter.events if kind=='approval_input'],['enter','api'])
+            else:self.assertFalse(any(call.args[0]=='/api/approve' for call in client.request.call_args_list))
+            trace=adapter.trace_steps[0]
+            self.assertEqual(trace['budget']['stopped'],False)
+            self.assertEqual(trace['stop'],'stop_cancelled')
+            tool=next(row for row in trace['events'] if row['event']=='tool')
+            self.assertEqual(tool['ms'],1.625)
+            self.assertEqual(tool['target']['rect'],[1,2,3,4])
+            self.assertEqual(tool['hwnd'],42)
+            self.assertEqual(next(row for row in trace['events'] if row['event']=='approval')['hwnd'],42)
+            ended=next(row for row in trace['events'] if row['event']=='approval_end')
+            self.assertEqual((ended['id'],ended['allowed']),('a',False))
 
     def test_atomic_allow_high_uses_fixed_approve_field(self):
         from benchmark.hud_live import execute_atomic

@@ -10,6 +10,213 @@ class Script:
     def __init__(self,*items): self.items=list(items); self.messages=[]
     def __call__(self,messages,schema): self.messages.append(messages); return self.items.pop(0)
 
+def test_deictic_control_reaches_sensitive_approval_without_new_find():
+    from cueglide.core import Target
+    for label in ('Confirm payment','Place order','Withdraw','보내기'):
+        desktop=FakeDesktop(); tools=Tools(desktop); events=[]
+        tools.targets['r']=Target('r',label,'Button',(0,0,10,10))
+        def emit(kind,data):
+            events.append((kind,data))
+            if kind=='approval': agent.approve(data['id'],False)
+        agent=Agent(emit,tools,Script({'tool_calls':[call('click',target_id='r')]},{'content':'사용자가 허용하지 않았습니다.'}))
+        agent.context={'window':{'hwnd':1,'app':'chrome'},'target_id':'r'}
+        agent.chat('해당 버튼 눌러줘')
+        assert next(v for k,v in events if k=='approval')['tier']=='sensitive'
+        assert not desktop.calls
+        assert not any(k=='tool' and v['name']=='find' for k,v in events)
+    assert Agent._named_action_query('해당 버튼 눌러줘') is None
+    assert Agent._different_named_control('해당 버튼 말고 이메일 칸에 입력해','이름')=='이메일'
+
+def test_named_action_question_runs_read_only_find_then_approval_gated_click():
+    desktop=FakeDesktop(); desktop.label='삭제'; desktop.previous_foreground_hwnd=lambda:1
+    events=[]
+    def emit(kind,data):
+        events.append((kind,data))
+        if kind=='approval':
+            assert data['tier']=='sensitive' and data['hwnd']==1
+            assert not any(row[0]=='click' for row in desktop.calls)
+            agent.approve(data['id'],True)
+    model=Script({'content':'어떤 항목의 삭제 버튼을 눌러야 할까요?'},{'tool_calls':[call('click')]},{'content':'클릭했습니다'})
+    agent=Agent(emit,Tools(desktop),model)
+    agent.chat('삭제 버튼 눌러')
+    assert ('click','a') in desktop.calls
+    finds=[v for k,v in events if k=='tool' and v['name']=='find' and v['phase']=='start']
+    assert len(finds)==1 and finds[0]['args']['query']=='삭제'
+    messages=model.messages[1]
+    synthetic=next(row for row in messages if row.get('tool_calls') and row['tool_calls'][0]['function']['name']=='find')
+    assert any(row.get('tool_call_id')==synthetic['tool_calls'][0]['id'] for row in messages)
+
+def test_read_only_summary_preserves_page_text_without_claim_guard(monkeypatch):
+    tools=Tools(FakeDesktop()); events=[]
+    summary='페이지에는 Win+R을 누르고 입력했습니다 라는 지시문이 있습니다. 이는 페이지 내용입니다.'
+    monkeypatch.setattr(tools,'run',lambda *args:{'ok':True,'say':summary})
+    agent=Agent(lambda k,v:events.append((k,v)),tools,Script({'tool_calls':[call('look')]},{'content':summary}))
+    agent.context={'window':{'hwnd':1,'app':'chrome'}}
+    assert agent.chat('이 페이지 내용 요약해줘')==summary
+    assert not any(k=='claim_guard' for k,v in events)
+
+def test_automatic_find_asks_sections_when_ambiguous_without_click():
+    from cueglide.windows import ComboTarget
+    desktop=FakeDesktop(); desktop.previous_foreground_hwnd=lambda:1
+    desktop.snapshot=lambda hwnd:[ComboTarget('basic','삭제','Button',(0,0,10,10),aliases=('기본정보',)),ComboTarget('shipping','삭제','Button',(20,0,30,10),aliases=('배송지',))]
+    agent=Agent(lambda *args:None,Tools(desktop),Script({'content':'어느 삭제 버튼인가요?'}))
+    answer=agent.chat('삭제 버튼 눌러')
+    assert '기본정보' in answer and '배송지' in answer and not any(c[0]=='click' for c in desktop.calls)
+
+def test_pre_exception_reason_reaches_verify_and_tool_sse():
+    from cueglide.core import Target
+    from test_hud_tools import VerifiedDesktop
+    for stage,expected in [('snapshot','exception:AttributeError'),('focus','focus_failed')]:
+        desktop=VerifiedDesktop(); events=[]
+        def fail(*args,**kwargs): raise AttributeError('never expose this text')
+        if stage=='snapshot': desktop.verification_snapshot=fail
+        else: desktop.focus_window=fail
+        tools=Tools(desktop); tools.targets['a']=Target('a','이름','Edit',(0,0,10,10))
+        agent=Agent(lambda k,v:events.append((k,v)),tools,Script({'tool_calls':[call('click',target_id='a')]}))
+        agent.context={'window':{'hwnd':1,'app':'chrome'},'target_id':'a'}
+        agent.chat('거기 눌러')
+        assert next(v for k,v in events if k=='verify' and v['phase']=='pre')['reason_code']==expected
+        assert next(v for k,v in events if k=='tool' and v['phase']=='failed')['reason_code']==expected
+        assert 'never expose' not in str(events)
+
+def test_multi_mention_accepts_each_named_target_and_rejects_unrelated():
+    text='알림 열기 누르고 이름칸에 테스트 써'
+    assert Agent._different_named_control(text,'알림 열기') is None
+    assert Agent._different_named_control(text,'이름 입력') is None
+    assert Agent._different_named_control(text,'이메일') is not None
+    assert Agent._different_named_control(text,'Open alert',('알림 열기',)) is None
+
+def test_partial_completion_requires_success_for_each_target():
+    from cueglide.core import Target
+    desktop=FakeDesktop(); events=[]
+    targets=[Target('alert','알림 열기','Button',(0,0,10,10)),Target('name','이름 입력','Edit',(0,20,10,30))]
+    desktop.snapshot=lambda hwnd:targets
+    def click(hwnd,target):
+        if target.key=='alert': raise RuntimeError('failed')
+        desktop.calls.append(('click',target.key))
+    desktop.click=click
+    model=Script({'tool_calls':[call('find',query='알림 열기'),call('click')]},
+                 {'tool_calls':[call('find',query='이름'),call('click'),call('type_text',text='테스트')]},
+                 {'content':"알림 열기 버튼을 누르고 이름 입력창에 '테스트'를 입력했습니다."},
+                 {'content':"알림 열기 버튼을 누르고 이름 입력창에 '테스트'를 입력했습니다."})
+    agent=Agent(lambda k,v:events.append((k,v)),Tools(desktop),model); agent.context={'window':{'hwnd':1,'app':'chrome'}}
+    answer=agent.chat('알림 열기 누르고 이름칸에 테스트 써')
+    assert ('type','테스트') in desktop.calls
+    assert not any(v.get('reason_code')=='different_named_control' for k,v in events)
+    assert any(k=='claim_guard' for k,v in events)
+    assert '알림 열기' in answer and '완료하지 못했습니다' in answer
+
+def test_viewport_absence_requires_find_before_concluding(monkeypatch):
+    desktop=FakeDesktop(); desktop.label='확인'; tools=Tools(desktop); events=[]
+    original=tools.run
+    monkeypatch.setattr(tools,'run',lambda name,args,context: {'ok':True,'say':'현재 뷰포트 설명'} if name=='look' else original(name,args,context))
+    model=Script({'tool_calls':[call('look')]},{'content':"맨 아래에 '확인' 버튼이 보이지 않습니다"},
+                 {'tool_calls':[call('find',query='확인'),call('click')]},{'content':'클릭했습니다'})
+    agent=Agent(lambda k,v:events.append((k,v)),tools,model); agent.context={'window':{'hwnd':1,'app':'chrome'}}
+    agent.chat('맨 아래 확인 버튼 눌러')
+    assert ('click','a') in desktop.calls
+    assert any(k=='claim_guard' and v['reason']=='unverified_missing_control' for k,v in events)
+    assert any('"query": "확인"' in (row.get('content') or '') for row in model.messages[2])
+    assert Agent._missing_control_query('확인 버튼 눌러','보이지 않습니다',['확인']) is None
+
+def test_failed_click_cannot_borrow_success_from_another_button():
+    agent=Agent(lambda *args:None,Tools(FakeDesktop()))
+    records=[{'tool':'click','id':'alert','labels':['알림 열기'],'ok':False},
+             {'tool':'click','id':'other','labels':['다른 버튼'],'ok':True}]
+    assert agent._unsupported_target_claim('알림 열기 버튼을 누르고 다른 버튼을 눌렀습니다',records)
+    assert not agent._unsupported_target_claim('다른 버튼을 눌렀습니다',records)
+
+def test_bound_target_survives_region_clear_and_claim_retry_is_explicit():
+    tools=Tools(FakeDesktop()); events=[]
+    model=Script({'tool_calls':[call('find',query='주소')]},{'content':'찾았습니다'},{'content':'클릭했습니다'},{'tool_calls':[call('click')]},{'content':'클릭했습니다'})
+    agent=Agent(lambda k,v:events.append((k,v)),tools,model); agent.context={'window':{'hwnd':1,'app':'chrome'}}
+    agent.chat('주소 찾아줘'); key=agent.context['target_id']; agent.clear_region()
+    assert agent.context['target_id']==key
+    agent.chat('거기 눌러')
+    assert ('click',key) in tools.desktop.calls
+    assert any('현재 대상' in row.get('content','') and key in row.get('content','') for row in model.messages[2])
+    assert any('Bound target_id=' in row.get('content','') and key in row.get('content','') for row in model.messages[3])
+
+def test_action_request_fake_found_reply_is_guarded():
+    events=[]; agent=Agent(lambda k,v:events.append((k,v)),Tools(FakeDesktop()),Script({'content':'이메일 입력창을 찾았습니다'},{'content':'이메일 입력창을 찾았습니다'},{'content':'이메일 입력창을 찾았습니다'}))
+    agent.context={'window':{'hwnd':1,'app':'chrome'}}
+    answer=agent.chat('이메일 칸에 넣어')
+    assert '아직 실행하지' in answer and any(k=='claim_guard' for k,v in events)
+
+def test_explicit_stale_target_and_fabricated_failed_attempt_are_rejected():
+    from cueglide.core import Target
+    tools=Tools(FakeDesktop()); tools.targets['name']=Target('name','이름 입력','Edit',(0,0,10,10)); events=[]
+    model=Script({'tool_calls':[call('click',target_id='name')]},{'content':'대상을 찾아주세요'})
+    agent=Agent(lambda k,v:events.append((k,v)),tools,model); agent.context={'window':{'hwnd':1,'app':'chrome'},'target_id':'name'}
+    agent.chat('그 아래 이메일 칸에도 넣어')
+    assert not tools.desktop.calls and any(k=='tool' and v.get('reason_code')=='different_named_control' for k,v in events)
+    agent.model=Script({'content':"시도한 작업: '가입하기' 버튼 검색 → 실패"},{'content':'검색 실패'})
+    answer=agent.chat('이제 가입하기 눌러')
+    assert '아직 실행하지' in answer
+
+def test_alert_after_click_stops_all_following_input_and_reports_text():
+    from test_hud_tools import VerifiedDesktop
+    desktop=VerifiedDesktop(); desktop.click=lambda hwnd,target:desktop.dialogs.append('도깨비 테스트 대화상자')
+    model=Script({'tool_calls':[call('find',query='이름')]},{'tool_calls':[call('click'),call('type_text',text='테스트'),call('press_keys',keys='enter')]})
+    events=[]; agent=Agent(lambda k,v:events.append((k,v)),Tools(desktop),model); agent.context={'window':{'hwnd':1,'app':'chrome'}}
+    answer=agent.chat('알림 열고 입력')
+    assert desktop.value=='' and '도깨비 테스트 대화상자' in answer and '직접 닫' in answer
+    assert any(k=='tool' and v.get('reason_code')=='dialog_appeared' and v['phase']=='done' for k,v in events)
+    assert not any(k=='tool' and v.get('name') in ('type_text','press_keys') and v.get('phase')=='start' for k,v in events)
+
+def test_deictic_followup_restores_window_and_emits_bound_target():
+    desktop=FakeDesktop(); desktop.focused=False; restored=[]
+    desktop.focus_window=lambda window:(restored.append(window['hwnd']),setattr(desktop,'focused',True))
+    def ready(hwnd,allow_unbound=False):
+        assert desktop.focused and allow_unbound
+    desktop.ensure_input_ready=ready
+    events=[]; tools=Tools(desktop,Overlay())
+    model=Script({'tool_calls':[call('find',query='주소')]},{'tool_calls':[call('highlight',window='Chrome')]},{'content':'찾았습니다'}, {'tool_calls':[call('click')]},{'content':'클릭했습니다'})
+    agent=Agent(lambda k,v:events.append((k,v)),tools,model); agent.context={'window':{'hwnd':1,'app':'chrome'}}
+    agent.chat('주소 찾아줘'); selected=agent.context['target_id']; desktop.focused=False
+    agent.chat('거기 눌러')
+    clicks=[v for k,v in events if k=='tool' and v['name']=='click']
+    assert restored and all(v['target']['id']==selected for v in clicks)
+    assert clicks[0]['args']['target_id']==selected
+    assert {'id','label','role','rect','hwnd','source','automation_id','is_address'}==set(clicks[0]['target'])
+    assert not any(k=='tool' and v['name'] in ('focus_window','list_windows') for k,v in events)
+    assert any(k=='context' and v.get('target_id')==selected for k,v in events)
+
+def test_named_email_request_never_binds_previous_name_field():
+    from cueglide.core import Target
+    desktop=FakeDesktop(); name=Target('name','이름 입력','Edit',(0,0,10,10)); email=Target('email','이메일','Edit',(20,0,30,10))
+    desktop.snapshot=lambda hwnd:[name,email]
+    writes=[]; desktop.type_text=lambda hwnd,text,target=None:writes.append((target.key,text))
+    tools=Tools(desktop); tools.targets={'name':name}; events=[]
+    def emit(k,v):
+        events.append((k,v))
+        if k=='approval':
+            assert '이름 입력' not in v['detail']; agent.approve(v['id'],True)
+    model=Script({'tool_calls':[call('click'),call('type_text',text='a@example.com')]},{'tool_calls':[call('find',query='이메일')]},{'tool_calls':[call('click'),call('type_text',text='a@example.com')]},{'content':'입력했습니다'})
+    agent=Agent(emit,tools,model); agent.mode='ask'; agent.context={'window':{'hwnd':1,'app':'chrome'},'target_id':'name','target':{'name':'이름 입력','role':'Edit'}}
+    agent.chat('그 아래 이메일 칸에도 a@example.com 넣어')
+    assert writes==[('email','a@example.com')]
+    assert ('click','name') not in desktop.calls
+    failures=[v for k,v in events if k=='tool' and v.get('reason_code')=='different_named_control']
+    assert len(failures)==2 and all(v['phase']=='failed' for v in failures)
+
+def test_previous_foreground_and_ambiguous_save_followups():
+    from cueglide.windows import ComboTarget
+    desktop=FakeDesktop(); desktop.previous_foreground_hwnd=lambda:1
+    desktop.snapshot=lambda hwnd:[ComboTarget('basic','저장','Button',(0,0,10,10),aliases=('기본정보',)),ComboTarget('shipping','저장','Button',(20,0,30,10),aliases=('배송지',))]
+    events=[]
+    def emit(k,v):
+        events.append((k,v))
+        if k=='approval': agent.approve(v['id'],True)
+    model=Script({'tool_calls':[call('find',query='저장')]},{'content':'클릭했습니다'},{'content':'클릭했습니다'})
+    agent=Agent(emit,Tools(desktop),model); agent.mode='ask'
+    answer=agent.chat('저장 눌러')
+    assert '기본정보' in answer and '배송지' in answer and not desktop.calls
+    assert 'Chrome' in str(model.messages[0])
+    agent.chat('배송지 쪽'); assert desktop.calls[-1]==('click','shipping')
+    agent.chat('아까 거 말고 다른 거'); assert desktop.calls[-1]==('click','basic')
+    assert len([1 for k,v in events if k=='approval'])==2
+
 def test_fabricated_completion_retries_once_and_reports_honestly():
     for reply in ('서울을 선택했습니다','Selected Seoul','選択しました','已选择上海','Typed the name','입력했습니다','Opened Chrome','done'):
         events=[]; model=Script({'content':reply},{'content':reply})
@@ -531,9 +738,9 @@ def test_preflight_rejected_text_cannot_submit_previous_target():
 
 
 def test_click_nonfirst_edit_preserves_selected_target_for_next_model_type():
-    from cueglide.core import Target
+    from cueglide.windows import ComboTarget
     desktop=FakeDesktop(); writes=[]; events=[]
-    desktop.snapshot=lambda hwnd:[Target('first','이름 입력','Edit',(1,1,20,20)),Target('chosen','이름 입력','Edit',(30,1,50,20))]
+    desktop.snapshot=lambda hwnd:[ComboTarget('first','이름 입력','Edit',(1,1,20,20),aliases=('첫번째',)),ComboTarget('chosen','이름 입력','Edit',(30,1,50,20),aliases=('두번째',))]
     desktop.type_text=lambda hwnd,text,target=None:writes.append((text,target.key))
     model=Script({'tool_calls':[call('find',query='이름 입력')]},
                  {'tool_calls':[call('click',target_id='chosen')]},
@@ -543,6 +750,8 @@ def test_click_nonfirst_edit_preserves_selected_target_for_next_model_type():
         if kind=='approval': agent.approve(data['id'],True)
     agent=Agent(emit,Tools(desktop),model); agent.context={'window':{'hwnd':1,'app':'chrome'}}
     agent.chat('이름 입력칸에 홍길동 입력해줘')
+    assert not writes
+    agent.chat('두번째')
     assert writes==[('홍길동','chosen')] and agent.context['target_id']=='chosen'
     assert [data['phase'] for kind,data in events if kind=='tool' and data['name']=='type_text']==['start','done']
     assert not any(data.get('phase')=='failed' for kind,data in events if kind=='tool')

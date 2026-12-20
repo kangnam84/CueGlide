@@ -38,6 +38,8 @@ class ComboTarget(Target):
     # Search metadata must not change approval identity or hit-test equality.
     aliases: tuple[str, ...] = field(default=(), compare=False)
     protected: bool = False
+    offscreen: bool = False
+    runtime_id: tuple = field(default=(), compare=False)
 
     def __eq__(self, other):
         if not isinstance(other, Target):
@@ -226,12 +228,15 @@ def _target(node, window, *, expected="", page=False):
     if role not in _ROLES and role != "Edit" and not (page and role == "ComboBox") and not (role == "Text" and expected):
         return None
     protected = bool(node.IsPassword)
-    if (protected and not (page and role == "Edit")) or node.IsOffscreen or not node.IsEnabled:
+    offscreen = bool(node.IsOffscreen)
+    if (protected and not (page and role == "Edit")) or not node.IsEnabled:
+        return None
+    if offscreen and not (page and _document_descendant(node)):
         return None
     if role == "Edit" and not page and not _browser_toolbar(node, identity[0]):
         return None
     rect = node.BoundingRectangle
-    if not (
+    if not offscreen and not (
         bounds.left <= rect.left < rect.right <= bounds.right
         and bounds.top <= rect.top < rect.bottom <= bounds.bottom
     ):
@@ -251,7 +256,7 @@ def _target(node, window, *, expected="", page=False):
         return None
     coords = (rect.left, rect.top, rect.right, rect.bottom)
     # The virtual desktop may include gaps and monitors to the left of (0, 0).
-    monitor = user.MonitorFromPoint(_center(coords), 0)
+    monitor = user.MonitorFromPoint(_center(identity[3] if offscreen else coords), 0)
     if not monitor:
         return None
     key = sha256(
@@ -260,13 +265,67 @@ def _target(node, window, *, expected="", page=False):
     toggle = None
     if role == "CheckBox" and (pattern := node.GetTogglePattern()):
         toggle = pattern.ToggleState
-    if page and role in ("ComboBox", "Edit", "CheckBox"):
-        return ComboTarget(key, label, role, coords, toggle, aliases, protected)
+    if page and (offscreen or role in ("ComboBox", "Edit", "CheckBox")):
+        return ComboTarget(key, label, role, coords, toggle, aliases, protected, offscreen, tuple(runtime_id))
     return Target(key, label, role, coords, toggle)
 
 
-def snapshot(hwnd: int, *, expected: str = "", complete: bool = False, page: bool = False) -> list[Target]:
-    """Only explicit result checks may include a matching static text node."""
+def _document_descendant(node):
+    for _ in range(64):
+        parent = getattr(node, "GetParentControl", None)
+        node = parent() if parent else None
+        if not node:
+            return False
+        if node.ControlTypeName == "DocumentControl":
+            return True
+        if node.ControlTypeName == "WindowControl":
+            return False
+    return False
+
+
+def scroll_into_view(target, *, element=None):
+    """Scroll the cached UIA node; callers must re-snapshot before dispatch.
+
+    The cache must come from snapshot(elements=...). Never locate by label or
+    issue wheel/key events, which could affect a different target/window.
+    """
+    if element is None or not getattr(target, "runtime_id", ()):
+        raise RuntimeError("scroll_target_unverified")
+    if (tuple(element.GetRuntimeId()) != target.runtime_id or not element.IsEnabled
+            or not _document_descendant(element)):
+        raise RuntimeError("scroll_target_unverified")
+    scrolled = False
+    try:
+        getter = getattr(element, "GetScrollItemPattern", None)
+        pattern = getter() if getter else None
+        if pattern:
+            pattern.ScrollIntoView()
+            scrolled = True
+    except Exception:
+        pass
+    if not scrolled:
+        try:
+            element.SetFocus()
+        except Exception:
+            getter = getattr(element, "GetLegacyIAccessiblePattern", None)
+            pattern = getter() if getter else None
+            if not pattern:
+                raise RuntimeError("scroll_unavailable") from None
+            pattern.Select(1)  # SELFLAG_TAKEFOCUS; never DoDefaultAction.
+    rect = element.BoundingRectangle
+    coords = (rect.left, rect.top, rect.right, rect.bottom)
+    if (element.IsOffscreen or not element.IsEnabled or not all(isfinite(x) for x in coords)
+            or rect.right <= rect.left or rect.bottom <= rect.top):
+        raise RuntimeError("scroll_not_visible")
+    return coords
+
+
+def snapshot(hwnd: int, *, expected: str = "", complete: bool = False, page: bool = False,
+             elements: dict | None = None) -> list[Target]:
+    """Collect targets and optionally their UIA nodes in the same traversal.
+
+    Only explicit result checks may include a matching static text node.
+    """
     import uiautomation as auto
 
     window = _window(hwnd)
@@ -294,6 +353,8 @@ def snapshot(hwnd: int, *, expected: str = "", complete: bool = False, page: boo
                         unique.setdefault(normalize(value), value)
                     target = replace(target, aliases=tuple(unique.values()))
                 targets.append(target)
+                if elements is not None:
+                    elements[target.key] = node
             if node.ControlTypeName != "EditControl":
                 stack.append(node.GetFirstChildControl())
         if complete and (any(stack) or _window(hwnd)[0] != window[0]):

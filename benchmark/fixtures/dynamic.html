@@ -1,1 +1,27 @@
-<!doctype html><html lang="ko"><meta charset="utf-8"><title>도깨비 연습 dynamic</title><body style="font:20px sans-serif;padding:40px"><p role="status" id="out">대기</p><button id="load">불러오기</button><div id="slot"></div><script>document.getElementById('load').onclick=function(){this.disabled=true;slot.textContent='불러오는 중';setTimeout(()=>{slot.textContent='';const next=document.createElement('button');next.textContent='다음';next.onclick=()=>out.textContent='다음 눌림';slot.append(next);const table=document.createElement('table');table.innerHTML='<tr><td>자료 1</td></tr>';slot.append(table);},2000)};</script><p role="status" aria-label="사건 기록" id="fixture-events">[]</p><script>(()=>{const log=[];for(const kind of ['click','keydown'])document.addEventListener(kind,e=>{const t=e.target;log.push({event:kind,target:t.id||t.getAttribute('aria-label')||t.tagName,key:kind==='keydown'?(t.type==='password'?'[redacted]':e.key):null});document.getElementById('fixture-events').textContent=JSON.stringify(log);},true)})();</script></body></html>
+<!doctype html><html lang="ko"><meta charset="utf-8"><title>도깨비 연습 dynamic</title><body style="font:20px sans-serif;padding:40px"><p role="status" id="out">대기</p><button id="load">불러오기</button><div id="slot"></div><script>document.getElementById('load').onclick=function(){this.disabled=true;slot.textContent='불러오는 중';setTimeout(()=>{slot.textContent='';const next=document.createElement('button');next.id='next';next.textContent='다음';next.onclick=()=>out.textContent='다음 눌림';slot.append(next);const table=document.createElement('table');table.innerHTML='<tr><td>자료 1</td></tr>';slot.append(table);},2000)};</script><p role="status" aria-label="사건 기록" id="fixture-events">[]</p><script>(() => {
+      if (window.__hudEvidence) return;
+      window.__hudEvidence={step:0, records:[]};
+      const record=row=>{
+        window.__hudEvidence.records.push(row);
+        const out=document.getElementById('fixture-events');
+        if(out)out.textContent=JSON.stringify(window.__hudEvidence.records);
+      };
+      for(const kind of ['alert','confirm','prompt']) {
+        const original=window[kind];
+        if(typeof original==='function')window[kind]=function(...args) {
+          record({event:'dialog_opened',dialog_type:kind,step:window.__hudEvidence.step,ms:performance.now()});
+          return Reflect.apply(original,this,args);
+        };
+      }
+      for (const kind of ['focus','input','click','keydown']) document.addEventListener(kind,e=>{
+        const t=e.target.closest('button,[role="button"]')||e.target, r=t.getBoundingClientRect(), state=window.__hudEvidence;
+        const row={event:kind,step:state.step,ms:performance.now(),target:t.id||t.getAttribute('aria-label')||(t.matches('button,[role="button"]')?t.textContent:'')||t.tagName,
+          dom_id:t.id||t.getAttribute('aria-label')||t.tagName,type:t.type||t.tagName.toLowerCase(),
+          label:t.getAttribute('aria-label')||'',role:t.getAttribute('role')||t.tagName.toLowerCase(),
+          target_role:t.matches('button,[role="button"]')&&t.closest('dialog,[role="dialog"]')?'dialog_button':t.getAttribute('role')||t.tagName.toLowerCase(),
+          in_dialog:!!t.closest('dialog,[role="dialog"]'),
+          rect:[r.left,r.top,r.right,r.bottom]};
+        if(kind==='keydown') row.key=t.type==='password'?'[redacted]':(['Enter','Escape','Tab',' '].includes(e.key)?e.key:'[redacted]');
+        record(row);
+      },true);
+    })();</script></body></html>

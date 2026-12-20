@@ -28,6 +28,89 @@ def test_model_catalogue_storage_is_temporary(tmp_path, monkeypatch):
     assert models._gemini_key() == ''
 
 
+def test_windows_snapshot_collects_final_target_elements_in_one_walk(monkeypatch):
+    import sys
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    if sys.platform!='win32':pytest.skip('Windows structures')
+    from cueglide import windows
+    button=SimpleNamespace(IsPassword=False,ControlTypeName='ButtonControl',
+        GetNextSiblingControl=Mock(return_value=None),GetFirstChildControl=Mock(return_value=None))
+    combo=SimpleNamespace(IsPassword=False,ControlTypeName='ComboBoxControl',
+        GetNextSiblingControl=Mock(return_value=button),GetFirstChildControl=Mock(return_value=None))
+    root=SimpleNamespace(NativeWindowHandle=123,GetFirstChildControl=Mock(return_value=combo))
+    auto=SimpleNamespace(UIAutomationInitializerInThread=nullcontext,ControlFromHandle=Mock(return_value=root))
+    monkeypatch.setitem(sys.modules,'uiautomation',auto)
+    monkeypatch.setattr(windows,'_window',lambda hwnd:('identity',None))
+    targets=[windows.ComboTarget('combo-key','Choice','ComboBox',(0,0,10,10),None,('Existing',)),
+             windows.Target('button-key','Go','Button',(10,0,20,10))]
+    target=Mock(side_effect=lambda node,*args,**kwargs:targets[0] if node is combo else targets[1])
+    monkeypatch.setattr(windows,'_target',target)
+    monkeypatch.setattr(windows,'_combo_aliases',lambda node,deadline:('New option',))
+    elements={}
+    returned=windows.snapshot(123,page=True,elements=elements)
+    assert set(elements)=={item.key for item in returned}
+    assert elements=={'combo-key':combo,'button-key':button}
+    assert returned[0] is not targets[0] and returned[0].aliases==('Existing','New option')
+    assert target.call_count==2
+    root.GetFirstChildControl.assert_called_once()
+    combo.GetFirstChildControl.assert_called_once()
+    button.GetFirstChildControl.assert_called_once()
+    assert windows.snapshot(123,page=True)==returned
+
+
+@pytest.mark.parametrize('fallback', ['scroll', 'focus', 'legacy'])
+def test_offscreen_document_target_scrolls_and_reverifies(monkeypatch, fallback):
+    import sys
+    from types import SimpleNamespace as NS
+    from unittest.mock import Mock
+    if sys.platform!='win32':pytest.skip('Windows structures')
+    from cueglide import windows as win
+    monkeypatch.setattr(win,'user',NS(MonitorFromPoint=lambda *args:1))
+    document=NS(ControlTypeName='DocumentControl')
+    node=NS(ControlTypeName='ButtonControl',IsPassword=False,IsOffscreen=True,
+        IsEnabled=True,Name='Confirm',GetRuntimeId=lambda:[1,2],
+        BoundingRectangle=win.w.RECT(0,1200,100,1240),GetParentControl=lambda:document)
+    window=((7,8,'Fixture',(0,0,800,600),96),win.w.RECT(0,0,800,600))
+    assert win._target(node,window,page=False) is None
+    target=win._target(node,window,page=True)
+    assert target.offscreen and target.runtime_id==(1,2)
+    def reveal():
+        node.IsOffscreen=False
+        node.BoundingRectangle=win.w.RECT(0,100,100,140)
+    node.GetScrollItemPattern=lambda:NS(ScrollIntoView=reveal) if fallback=='scroll' else None
+    node.SetFocus=Mock(side_effect=reveal if fallback=='focus' else RuntimeError('not supported'))
+    node.GetLegacyIAccessiblePattern=lambda:NS(Select=lambda flags:reveal())
+    assert win.scroll_into_view(target,element=node)==(0,100,100,140)
+    visible=win._target(node,window,page=True)
+    assert not getattr(visible,'offscreen',False) and visible.key==target.key
+    if fallback=='scroll':node.SetFocus.assert_not_called()
+    node.IsOffscreen=True;node.IsEnabled=False
+    assert win._target(node,window,page=True) is None
+    with pytest.raises(RuntimeError):win.scroll_into_view(target,element=node)
+    node.IsEnabled=True;node.IsPassword=True
+    assert win._target(node,window,page=True) is None
+    node.IsPassword=False;node.GetParentControl=lambda:NS(ControlTypeName='WindowControl')
+    assert win._target(node,window,page=True) is None
+
+
+def test_offscreen_scroll_rejects_missing_stale_or_unrevealed_node(monkeypatch):
+    import sys
+    from types import SimpleNamespace as NS
+    if sys.platform!='win32':pytest.skip('Windows structures')
+    from cueglide import windows as win
+    target=win.ComboTarget('key','Confirm','Button',(0,0,0,0),offscreen=True,runtime_id=(1,))
+    with pytest.raises(RuntimeError):win.scroll_into_view(target)
+    node=NS(GetRuntimeId=lambda:[2],IsEnabled=True)
+    with pytest.raises(RuntimeError):win.scroll_into_view(target,element=node)
+    node.GetRuntimeId=lambda:[1]
+    node.GetParentControl=lambda:NS(ControlTypeName='DocumentControl')
+    node.GetScrollItemPattern=lambda:NS(ScrollIntoView=lambda:None)
+    node.IsOffscreen=True;node.BoundingRectangle=win.w.RECT(0,0,0,0)
+    with pytest.raises(RuntimeError,match='scroll_not_visible'):win.scroll_into_view(target,element=node)
+
+
 class FakeAgent:
     mode = 'ask'
     def __init__(self):
@@ -144,6 +227,20 @@ def test_accounts_crud_and_login_display_only(server,tmp_path):
     assert api(server,'POST','/api/accounts/config',{'strategy':'stay','switch_threshold':0.8})[0]==200
     assert api(server,'DELETE',path)[0]==204
     assert api(server,'GET','/api/accounts')[1]['accounts']==[]
+
+
+def test_state_hud_windows_are_owned_and_failure_is_unknown(server):
+    from types import SimpleNamespace as NS
+    seen=[]
+    server.window_pids={100}
+    server.window_manager=NS(find_windows=lambda title,pids:seen.append((title,pids)) or [11,12,11],
+                            window_pid=lambda hwnd:100 if hwnd==11 else 999)
+    assert server.state()['hud_hwnds']==[11]
+    assert seen==[('도깨비 · DOKKAEBI',{100})]
+    server.window_manager.find_windows=lambda *args:(_ for _ in ()).throw(OSError('fake'))
+    assert server.state()['hud_hwnds'] is None
+    server.window_pids=set()
+    assert server.state()['hud_hwnds']==[]
 
 
 def test_auth_and_state(server):

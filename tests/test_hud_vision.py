@@ -193,3 +193,49 @@ class VisionBenchmarkEndpointTests(unittest.TestCase):
         with patch('sys.argv',['vision_bench','--mode','heldout']),patch('sys.stderr'):
             with self.assertRaises(SystemExit) as raised:main()
             self.assertEqual(raised.exception.code,2)
+
+class IsolatedWindowCaptureTests(unittest.TestCase):
+    def fake_windows(self, success=True):
+        from unittest.mock import MagicMock
+        import ctypes
+        user,gdi=MagicMock(),MagicMock()
+        # HUD covers the whole target in the desktop, but is a different window.
+        self.hud_rect=(10,20,110,100)
+        self.target_color=bytes([10,20,30,255])
+        self.hud_color=bytes([240,1,1,255])
+        def rect(hwnd,out):
+            out._obj.left,out._obj.top,out._obj.right,out._obj.bottom=(10,20,110,100)
+            return 1
+        user.GetWindowRect.side_effect=rect;user.IsIconic.return_value=0
+        user.GetDC.return_value=1;user.PrintWindow.return_value=int(success)
+        gdi.CreateCompatibleDC.return_value=2;gdi.CreateCompatibleBitmap.return_value=3;gdi.SelectObject.return_value=4
+        def read(dc,bmp,start,height,buffer,header,usage):
+            w=struct.unpack('<i',header.raw[4:8])[0]
+            ctypes.memmove(buffer,self.target_color*w*height,w*height*4)
+            return height
+        gdi.GetDIBits.side_effect=read
+        # Any screen copy would observe the overlapping HUD, and must not occur.
+        gdi.BitBlt.side_effect=AssertionError('HUD-contaminated desktop copy')
+        return user,gdi
+
+    def test_overlap_window_and_roi_ignore_desktop(self):
+        user,gdi=self.fake_windows()
+        with patch.object(v.C,'WinDLL',side_effect=lambda name,**kw:user if name=='user32' else gdi,create=True):
+            pixels,bounds=v._capture_raw(101,method='bitblt')
+            self.assertEqual(bounds,self.hud_rect)
+            self.assertEqual(pixels,self.target_color*100*80)
+            pixels,bounds=v._capture_raw(101,roi=(30,40,50,60),method='bitblt')
+            self.assertEqual(bounds,(30,40,50,60))
+            self.assertEqual(pixels,self.target_color*20*20)
+        self.assertEqual(user.PrintWindow.call_count,2)
+        self.assertEqual(user.PrintWindow.call_args.args[2],2)
+        gdi.BitBlt.assert_not_called();gdi.StretchBlt.assert_not_called()
+
+    def test_printwindow_failure_never_calls_model_or_desktop(self):
+        from unittest.mock import Mock
+        for roi in (None,(30,40,50,60)):
+            user,gdi=self.fake_windows(False);model=Mock()
+            with patch.object(v.C,'WinDLL',side_effect=lambda name,**kw:user if name=='user32' else gdi,create=True):
+                with self.assertRaises(v.WindowCaptureUnavailable):v.describe(101,'screen?',model,roi=roi)
+            model.assert_not_called();gdi.BitBlt.assert_not_called();gdi.StretchBlt.assert_not_called()
+            gdi.DeleteDC.assert_called();gdi.DeleteObject.assert_called();user.ReleaseDC.assert_called()

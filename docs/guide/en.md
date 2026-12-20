@@ -24,7 +24,7 @@ A connected vision model can find elements absent from the accessibility tree. I
 Hold Space outside text fields and buttons, or click the core or microphone. First use requires consent: audio may be sent to Microsoft. Recognition currently uses Korean (ko-KR). Recognized text is sent automatically by default; disable this in settings if preferred. Use text when voice is unavailable. Browser enforcement of administrator voice restrictions requires deployment validation.
 
 ## 8. Model selection
-Choose an available model from the top menu; stop the current task first. CP Qwen “local” refers to an organization model server, not necessarily this PC. Gemini sends conversation and permitted screen images to an external cloud. Claude is an explicitly enabled CLI integration for local testing, not an offline model; do not enable it in distributions. Read the reason beside unavailable models.
+Register an OpenAI-compatible or ACP server in Settings > Model servers, or use servers provided by administrator policy. Server keys are stored write-only with Windows DPAPI protection; saved plaintext keys are not displayed again. Claude/Codex subscriptions and the Gemini key are separate settings, not model-server registration. Then choose an available model from the top model menu; stop any current task first. Check where the server runs and how it handles data. A “local” label does not guarantee processing only on this PC. Cloud models may receive conversations and permitted screen images externally. Read unavailable-model reasons and administrator restrictions.
 
 ## 9. Administrator policy and audit
 See [enterprise policy](../enterprise.md). Administrator fields take precedence. Empty app and model-host allowlists block access. Invalid policy uses safe defaults that lock Ask and restrict voice. Audit metadata is stored in `%LOCALAPPDATA%/Dokkaebi/audit` for 30 days, excluding conversation text and images. Logs are not tamper-proof. End-to-end enforcement requires deployment integration validation.
@@ -52,3 +52,4 @@ Conversation and window/target context may reach the selected model. The vision 
 | Tab / Shift+Tab | Move between controls |
 
 Sources: [contract](../hud-contract.md), [models](../models.md), [vision](../vision.md), [policy](../enterprise.md). Tour replay is available once connected to settings.
+

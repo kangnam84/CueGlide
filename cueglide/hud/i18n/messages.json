@@ -439,7 +439,8 @@
     "verify.final": "마지막 확인 완료",
     "verify.drift": "입력 후 값이 바뀌었습니다: {labels}",
     "server.error.verification_changed": "마지막 확인 이후 변경되었습니다. 대상을 다시 찾아 확인하세요.",
-    "server.error.verification_unavailable": "상태를 확인할 수 없어 다음 동작을 멈췄습니다."
+    "server.error.verification_unavailable": "상태를 확인할 수 없어 다음 동작을 멈췄습니다.",
+    "server.error.ambiguous": "대상이 여러 개입니다. 먼저 구역이나 대상 이름으로 하나를 선택해 주세요."
   },
   "en": {
     "app.name": "Dokkaebi",
@@ -881,7 +882,8 @@
     "verify.final": "Final check complete",
     "verify.drift": "Values changed after input: {labels}",
     "server.error.verification_changed": "The state has changed since the last check. Find the target again and verify it.",
-    "server.error.verification_unavailable": "Could not verify the state, so the next action was stopped."
+    "server.error.verification_unavailable": "Could not verify the state, so the next action was stopped.",
+    "server.error.ambiguous": "Several matching targets were found. Nothing was clicked. Specify one by its section or target name."
   },
   "ja": {
     "app.name": "トッケビ",
@@ -1323,7 +1325,8 @@
     "verify.final": "最終確認が完了しました",
     "verify.drift": "入力後に値が変わりました：{labels}",
     "server.error.verification_changed": "前回の確認後に状態が変わりました。対象を探し直して確認してください。",
-    "server.error.verification_unavailable": "状態を確認できないため、次の操作を停止しました。"
+    "server.error.verification_unavailable": "状態を確認できないため、次の操作を停止しました。",
+    "server.error.ambiguous": "一致する対象が複数見つかりました。まだクリックしていません。区画名や対象名で1つを指定してください。"
   },
   "zh": {
     "app.name": "Dokkaebi",
@@ -1765,6 +1768,7 @@
     "verify.final": "最终检查已完成",
     "verify.drift": "输入后值发生了变化：{labels}",
     "server.error.verification_changed": "状态自上次检查后已发生变化。请重新查找目标并确认。",
-    "server.error.verification_unavailable": "无法确认状态，已停止后续操作。"
+    "server.error.verification_unavailable": "无法确认状态，已停止后续操作。",
+    "server.error.ambiguous": "找到了多个匹配目标，尚未点击任何目标。请通过区域名称或目标名称指定其中一个。"
   }
 }

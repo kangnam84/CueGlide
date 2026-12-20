@@ -187,3 +187,13 @@ vision_bench는 사용자 홈의 모델 설정을 자동 탐색하지 않는다.
 CLI 예시의 꺾쇠 placeholder는 실제 로컬 파일/이름으로 바꾼다. endpoint JSON/비밀키를 공개 저장소에 추가하지 않는다. 순수 캡처 벤치는 endpoint 없이 실행할 수 있다. 이전 실측 수치는 과거 실행 기록이며 이번 공개 입력 방식 변경으로 실측을 재실행한 것은 아니다.
 
 검증: `python -m pytest tests/test_hud_vision.py -q -p no:asyncio` → `23 passed in 0.97s`. benchmark endpoint 테스트 3개 포함: 누락 오류, 환경변수/DPAPI 조회, inline 키 거부, CLI 선행 실패. source의 사용자 홈 모델설정 참조 제거 확인 완료.
+
+## S06 가림 창 캡처 수정
+
+HWND가 지정된 capture는 이제 method='bitblt'를 요청하더라도 PrintWindow(PW_RENDERFULLCONTENT=2)로 대상 창 자체만 렌더링한다. 실패 시 WindowCaptureUnavailable 예외로 종료하며 화면 DC의 BitBlt/StretchBlt로 대체하지 않는다. ROI도 창 전체를 격리 캡처한 메모리 버퍼에서 잘라 모델에 전달한다. FrameCache 워머 역시 printwindow를 요청한다. 따라서 별도 HUD 창이 대상 창을 덮는 경우 화면 사각형을 복사해 HUD를 섞는 경로가 제거됐다. HWND=None의 명시적 전체 화면 캡처는 기존 화면 동작을 유지한다.
+
+실패 정책은 HUD PID 마스킹 대신 캡처 중단이다. BLUE/UI는 WindowCaptureUnavailable을 대상 창 캡처 실패/가림 안내로 표시할 수 있다. PrintWindow가 성공을 보고하면서 검정/오래된 렌더를 반환하는 앱별 문제는 별도 검증 대상이며 WGC는 이번에 구현하지 않았다. 과거 표의 HWND BitBlt/ROI 지연 수치는 현재 구현의 성능 수치로 재사용하지 않는다. ROI는 이제 창 전체 PrintWindow 비용을 먼저 지불한다.
+
+가짜 Win32 테스트: HUD rect가 target rect 전체를 덮고 screen BitBlt가 HUD 오염을 유발하는 조건에서 창/ROI는 target pixels만 반환한다. PrintWindow 실패 시 ROI 유무 모두 모델을 호출하지 않고 GDI 리소스를 정리한다.
+
+검증 명령 `python -m pytest tests/test_hud_vision.py -q -p no:asyncio` 결과: `25 passed in 3.40s`. 실제 데스크톱 입력 또는 live S06 재실행은 수행하지 않았다.

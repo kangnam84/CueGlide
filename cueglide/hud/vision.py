@@ -63,6 +63,10 @@ _encode_lock=threading.Lock()
 _encode_cache={}
 
 
+class WindowCaptureUnavailable(RuntimeError):
+    """Target content cannot be isolated; never substitute the visible desktop."""
+
+
 def capture(hwnd=None, *, roi=None, maximum=1024, method='printwindow', timings=None, model_id='qwen3'):
     start=time.perf_counter()
     pixels,bounds=_capture_raw(hwnd,roi=roi,method=method,maximum=maximum if roi is None else None,patch=patch_size(model_id))
@@ -88,7 +92,18 @@ def capture(hwnd=None, *, roi=None, maximum=1024, method='printwindow', timings=
 
 
 def _capture_raw(hwnd=None, *, roi=None, method="printwindow", maximum=None, patch=32):
-    """Return PNG and original physical screen bounds; caller must be DPI aware."""
+    """Return BGRA and physical bounds. HWND always means isolated window content."""
+    if hwnd is not None and roi is not None:
+        if len(roi)!=4 or not all(type(n) in (int,float) and math.isfinite(n) for n in roi):
+            raise ValueError('Invalid ROI')
+        # PrintWindow renders the entire window into its own DC. Crop only this
+        # isolated buffer, never the desktop rectangle behind/over the window.
+        pixels,full=_capture_raw(hwnd,method='printwindow')
+        l,t,r,b=max(full[0],int(roi[0])),max(full[1],int(roi[1])),min(full[2],int(roi[2])),min(full[3],int(roi[3]))
+        if l>=r or t>=b: raise ValueError('Invalid ROI')
+        stride=(full[2]-full[0])*4
+        rows=(pixels[(y-full[1])*stride+(l-full[0])*4:(y-full[1])*stride+(r-full[0])*4] for y in range(t,b))
+        return b''.join(rows),(l,t,r,b)
     if not hasattr(C, 'WinDLL'):
         raise RuntimeError('Windows capture unavailable')
     u, g = C.WinDLL('user32', use_last_error=True), C.WinDLL('gdi32', use_last_error=True)
@@ -126,15 +141,18 @@ def _capture_raw(hwnd=None, *, roi=None, method="printwindow", maximum=None, pat
     scaled_dc=None; scaled_bmp=None; scaled_old=None
     try:
         source_w,source_h=w,h
-        direct_scale=bool(maximum and method=='bitblt')
+        direct_scale=bool(hwnd is None and maximum and method=='bitblt')
         if direct_scale: w,h=_dimensions(w,h,maximum,patch)
         mem=g.CreateCompatibleDC(dc); bmp=g.CreateCompatibleBitmap(dc,w,h)
         if not dc or not mem or not bmp: raise RuntimeError('Capture allocation failed')
         old=g.SelectObject(mem,bmp)
-        if direct_scale:
+        if hwnd is not None:
+            if not u.PrintWindow(hwnd,mem,2):
+                raise WindowCaptureUnavailable('Target window content unavailable or occluded; desktop fallback disabled')
+        elif direct_scale:
             g.SetStretchBltMode(mem,4);g.SetBrushOrgEx(mem,0,0,None)
             if not g.StretchBlt(mem,0,0,w,h,dc,l,t,source_w,source_h,0x00CC0020): raise RuntimeError('Resize capture failed')
-        elif not (hwnd is not None and roi is None and method=="printwindow" and u.PrintWindow(hwnd,mem,2)):
+        else:
             if not g.BitBlt(mem,0,0,w,h,dc,l,t,0x00CC0020): raise RuntimeError('Capture failed')
         read_dc,read_bmp=dc,bmp
         if maximum and not direct_scale:
@@ -346,7 +364,7 @@ class FrameCache:
         return u.GetForegroundWindow()==self.hwnd and not u.IsIconic(self.hwnd)
 
     def _refresh(self):
-        frame=self.capture_fn(self.hwnd,roi=self.roi,maximum=self.maximum,method='bitblt',model_id=self.model_id)
+        frame=self.capture_fn(self.hwnd,roi=self.roi,maximum=self.maximum,method='printwindow',model_id=self.model_id)
         with self._lock:
             previous=self._frame
             if previous and previous[1]==frame[1]:

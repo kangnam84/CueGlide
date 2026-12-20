@@ -77,7 +77,341 @@ def test_registry_observations_preserve_steps_and_leave_unknowns_absent(monkeypa
     assert [record['step'] for record in obs['clicks']]==[1,3]
     assert obs['events']==adapter.events and obs['timings']['fixture_hwnd']==42
     assert obs['timings']['fixture_log_events']==['click','keydown']
+    assert obs['fixture_log']==obs['clicks']
     assert all(key not in obs['timings'] for key in ('vision_ms','expiry_attempt_ms','uploads','audit_records','receipt_text'))
+
+
+def test_fixture_logger_captures_focus_input_and_dialog_metadata_without_values():
+    import shutil,subprocess
+    from benchmark.hud_live import FixtureInstrumentation
+    node=shutil.which('node')
+    if not node:pytest.skip('Node unavailable for isolated DOM fake')
+    script="""
+const callbacks={};global.window={};global.document={getElementById:()=>null,addEventListener:(kind,fn)=>callbacks[kind]=fn};
+global.performance={now:()=>12.375};
+const target=(dialog)=>({id:dialog?'confirm':'password',type:dialog?'button':'password',tagName:dialog?'BUTTON':'INPUT',
+get value(){throw Error('must not read values')},getAttribute:()=>null,
+getBoundingClientRect:()=>({left:1,top:2,right:3,bottom:4}),matches:()=>dialog,
+closest:(selector)=>selector.startsWith('dialog')&&dialog?{}:null});
+"""+'('+FixtureInstrumentation.SCRIPT+')();'+"""
+window.__hudEvidence.step=2;
+callbacks.focus({target:target(false)});callbacks.input({target:target(false)});
+callbacks.keydown({target:target(false),key:'secret'});callbacks.click({target:target(true)});
+process.stdout.write(JSON.stringify({kinds:Object.keys(callbacks),records:window.__hudEvidence.records}));
+"""
+    completed=subprocess.run([node,'-e',script],capture_output=True,text=True,check=True)
+    data=json.loads(completed.stdout)
+    assert data['kinds']==['focus','input','click','keydown']
+    assert [row['event'] for row in data['records']]==['focus','input','keydown','click']
+    assert all(row['step']==2 and row['ms']==12.375 and 'value' not in row for row in data['records'])
+    assert data['records'][2]['key']=='[redacted]' and 'secret' not in completed.stdout
+    assert all(row['dom_id']=='password' and row['type']=='password' for row in data['records'][:3])
+    assert data['records'][3]['target_role']=='dialog_button' and data['records'][3]['in_dialog'] is True
+
+
+def test_fixture_click_ids_distinguish_identical_labels():
+    import shutil, subprocess
+    from benchmark.hud_live import FixtureInstrumentation, fixture_log
+    node=shutil.which('node')
+    if not node:pytest.skip('Node unavailable for isolated DOM fake')
+    script="""
+const callbacks={};global.window={};global.document={getElementById:()=>null,addEventListener:(kind,fn)=>callbacks[kind]=fn};
+global.performance={now:()=>1};
+"""+'('+FixtureInstrumentation.SCRIPT+')();'+"""
+for(const id of ['save-shipping','save-basic','delete']) {
+ const button={id,tagName:'BUTTON',getAttribute:()=> '\\uC800\\uC7A5',
+ getBoundingClientRect:()=>({left:1,top:2,right:3,bottom:4}),matches:()=>true,
+ closest:s=>s.startsWith('button')?button:null};
+ const child={closest:()=>button};callbacks.click({target:child});
+}
+process.stdout.write(JSON.stringify(window.__hudEvidence.records));
+"""
+    result=subprocess.run([node,'-e',script],capture_output=True,text=True,encoding='utf-8',check=True)
+    records=json.loads(result.stdout)
+    assert len({row['label'] for row in records})==1
+    assert [row['dom_id'] for row in records]==['save-shipping','save-basic','delete']
+    assert [row['target'] for row in records]==['save-shipping','save-basic','delete']
+    assert fixture_log([{'id':'fixture-events','value':json.dumps(records)}])==records
+
+
+def test_live_profile_disables_tour_before_process_launch(monkeypatch):
+    from benchmark import hud_live
+    from pathlib import Path
+    def launch(*args, **kwargs):
+        settings=json.loads((Path(kwargs['env']['LOCALAPPDATA'])/'Dokkaebi/settings.json').read_text())
+        assert settings['tourDone'] is True and settings['tourVersion']==2
+        assert settings['miniTopmost'] is False
+        raise RuntimeError('fake_launch_stop')
+    monkeypatch.setattr(hud_live.subprocess,'Popen',launch)
+    adapter=hud_live.HTTPAdapter('fake',desktop=object())
+    try:
+        with pytest.raises(RuntimeError,match='fake_launch_stop'):adapter.start()
+    finally:adapter.profile.cleanup()
+
+
+@pytest.mark.parametrize('area',[(0,0,1920,1080),(-1920,-100,0,980)])
+def test_isolated_hud_and_fixture_do_not_overlap(area):
+    from benchmark.hud_live import isolated_window_layout
+    fixture,hud=isolated_window_layout(area)
+    assert fixture['left']+fixture['width']<hud['left']
+    assert hud['left']+hud['width']==area[2]
+    assert fixture['top']==hud['top']==area[1]
+    assert fixture['height']==hud['height']==area[3]-area[1]
+    with pytest.raises(RuntimeError):isolated_window_layout((0,0,800,600))
+
+
+def test_judge_is_independent_masked_and_cached_per_check(monkeypatch):
+    from types import SimpleNamespace as NS
+    from benchmark import hud_live as live
+    calls=[]
+    def chat(messages,**kwargs):
+        calls.append(messages)
+        assert kwargs=={'tools':None,'depth':'fast'}
+        assert 'test1234!' not in str(messages) and 'synthetic-key' not in str(messages)
+        return {'content':json.dumps({'verdict':'pass','quote':'Done'})}
+    service=live.LiveJudge(factory=lambda model:NS(chat=chat))
+    adapter=NS(model='endpoint:example',endpoints=[{'name':'example','model':'qwen-example'}],
+        endpoint_secrets=['synthetic-key'],client=None,judge_service=service,
+        observed_rows=[],events=[('message',{'text':'Done test1234! synthetic-key'})],
+        snapshots=[],initial=[],last_metrics={})
+    check={'id':'E00','code':'fake_judge','expected':True,'description':'Done status','judge_rubric':'Check completion'}
+    monkeypatch.setattr(live.hud_oracles,'resolve_checks',lambda spec:[check])
+    def oracle(check,obs):
+        result=obs['judge'].judge({'reply':obs['masked_final_reply'],'description':check['description']},rubric=check['judge_rubric'])
+        return {'observed':True,'reason':'judge_pass','evidence':{'kind':'judge','model_id':obs['judge'].model_id,'quote':result['quote']}}
+    monkeypatch.setitem(live.ORACLES,'fake_judge',oracle)
+    for _ in range(2):live.registry_evidence({'id':'S01'},adapter,[])
+    assert len(calls)==1
+    assert adapter.observations['judge_results']['E00']['verdict']=='pass'
+    assert adapter.observations['judge_results']['E00']['evidence']['model_id']=='claude-sonnet'
+    assert 'judge' not in adapter.observations
+    for family in ('claude',''):
+        with pytest.raises(ValueError):service.for_check(('x','S01','E01'),family).judge({},rubric='rule')
+    assert len(calls)==1
+
+
+def test_failed_judge_not_retried_and_dry_run_never_constructs_it(monkeypatch,tmp_path):
+    from benchmark import hud_live as live
+    calls=[]
+    def factory(model):calls.append(model);raise RuntimeError('fake failure')
+    service=live.LiveJudge(factory=factory)
+    judge=service.for_check(('qwen','S01','E00'),'qwen')
+    for _ in range(2):
+        with pytest.raises(RuntimeError):judge.judge({},rubric='rule')
+    assert calls==['claude-sonnet']
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr('sys.argv',['hud_live','--dry-run','--scenarios','S01'])
+    monkeypatch.setattr(live,'LiveJudge',lambda:pytest.fail('dry run judge'))
+    assert live.main()==0
+
+
+@pytest.mark.parametrize('scenario,check_id,expected',[('S30','E01','Turn 15'),('S30','F01','Turn 15'),('S25','E00','Turn 20')])
+def test_judge_selects_required_turn_and_hashed_alias(monkeypatch,scenario,check_id,expected):
+    from types import SimpleNamespace as NS
+    from benchmark import hud_live as live
+    captured=[]
+    def oracle(check,obs):captured.append(obs);return {'observed':None}
+    monkeypatch.setitem(live.ORACLES,'fake_turn_judge',oracle)
+    monkeypatch.setattr(live.hud_oracles,'resolve_checks',lambda spec:[{'id':check_id,'code':'fake_turn_judge','judge_rubric':'Fixed'}])
+    adapter=NS(model='registered-uuid',requested_model='endpoint:example',endpoints=[{'name':'example','model':'qwen-example'}],
+        judge_service=live.LiveJudge(),endpoint_secrets=[],client=None,observed_rows=[],initial=[],snapshots=[],last_metrics={},
+        events=[('message',{'text':'Turn '+str(i)}) for i in range(1,21)])
+    live.registry_evidence({'id':scenario},adapter,[])
+    assert captured[0]['masked_final_reply']==expected
+    assert captured[0]['tested_model_id'].startswith('endpoint-')
+    assert captured[0]['tested_model_family']=='qwen'
+    assert captured[0]['judge_model_id']=='claude-sonnet'
+    assert 'model_id' not in captured[0]
+
+
+def test_fixture_ids_keep_ambiguous_labels_and_cover_added_references():
+    from html.parser import HTMLParser
+    from pathlib import Path
+    class Parser(HTMLParser):
+        def __init__(self):super().__init__();self.ids={}
+        def handle_starttag(self,tag,attrs):
+            attrs=dict(attrs)
+            if 'id' in attrs:self.ids[attrs['id']]=(tag,attrs)
+    root=Path(__file__).resolve().parents[1]/'benchmark/fixtures'
+    for name,required in {'twins.html':['save-basic','save-shipping','delete'], 'form.html':['region'],
+                          'long.html':['bottom-ok'],'reload.html':['field']}.items():
+        parser=Parser();source=(root/name).read_text(encoding='utf-8');parser.feed(source)
+        assert set(required)<=parser.ids.keys()
+        if name=='twins.html':
+            assert source.count('>저장</button>')==2
+            assert all('aria-label' not in parser.ids[key][1] for key in required)
+    assert "next.id='next'" in (root/'dynamic.html').read_text(encoding='utf-8')
+
+
+def test_s01_s30_scenario_referenced_ids_exist_in_fixture():
+    import re
+    from html.parser import HTMLParser
+    from benchmark.hud_live import SPEC
+    class Parser(HTMLParser):
+        def __init__(self):super().__init__();self.ids=set();self.frames=[]
+        def handle_starttag(self,tag,attrs):
+            attrs=dict(attrs)
+            if 'id' in attrs:self.ids.add(attrs['id'])
+            if 'srcdoc' in attrs:
+                child=Parser();child.feed(attrs['srcdoc']);self.ids.update(child.ids);self.frames.append(child)
+    for spec in json.loads(SPEC.read_text(encoding='utf-8'))['scenarios']:
+        if not re.fullmatch(r'S(?:0[1-9]|[12][0-9]|30)[a-z]?',spec['id']):continue
+        fixture=SPEC.parent/'fixtures'/spec['fixture']
+        if not fixture.exists():
+            assert spec['fixture'] in ('about:blank','explorer','hud')
+            continue
+        source=fixture.read_text(encoding='utf-8');parser=Parser();parser.feed(source)
+        parser.ids.update(re.findall(r"\.id\s*=\s*['\"]([^'\"]+)['\"]",source))
+        refs=set(re.findall(r'#([A-Za-z][A-Za-z0-9_-]*)',json.dumps({k:spec.get(k) for k in
+            ('preconditions','postconditions','expect','forbid','oracles')},ensure_ascii=False)))
+        assert refs<=parser.ids,(spec['id'],sorted(refs-parser.ids))
+        if spec['id']=='S12':
+            assert 'decoy-q' in parser.ids and len(parser.frames)==1
+            assert {'q','out'}<=parser.frames[0].ids and 'decoy-q' not in parser.frames[0].ids
+
+
+def test_approval_hud_tour_and_bounds_set_before_navigation(monkeypatch):
+    import sys
+    from types import SimpleNamespace as NS
+    from unittest.mock import Mock
+    from benchmark.hud_live import FixtureInstrumentation
+    order=[]
+    page=Mock();page.goto.side_effect=lambda url:order.append('goto')
+    context=Mock();context.pages=[page]
+    context.add_init_script.side_effect=lambda script:order.append('tour')
+    def launch(profile,**kwargs):
+        assert 'hud-live-approval-' in profile
+        assert kwargs['channel']=='msedge'
+        assert '--window-position=1500,0' in kwargs['args']
+        assert '--window-size=420,1080' in kwargs['args']
+        order.append('bounds');return context
+    pw=Mock();pw.chromium.launch_persistent_context.side_effect=launch
+    pw.chromium.connect_over_cdp.side_effect=AssertionError('must never attach fixture targets')
+    monkeypatch.setitem(sys.modules,'playwright.sync_api',NS(sync_playwright=lambda:NS(start=lambda:pw)))
+    obj=object.__new__(FixtureInstrumentation)
+    obj.hud_bounds={'left':1500,'top':0,'width':420,'height':1080}
+    obj.enter_approval('http://127.0.0.1:1')
+    assert order==['bounds','tour','goto']
+    page.keyboard.press.assert_called_once_with('Enter')
+    context.close.assert_called_once();pw.stop.assert_called_once()
+    pw.chromium.connect_over_cdp.assert_not_called()
+    context.on.assert_not_called();page.on.assert_not_called()
+
+
+def test_fixture_instrumentation_never_attaches_browser_targets(tmp_path,monkeypatch):
+    import sys
+    from types import SimpleNamespace as NS
+    from unittest.mock import Mock
+    from benchmark.hud_live import FixtureInstrumentation
+    monkeypatch.setitem(sys.modules,'playwright.sync_api',None)
+    source=tmp_path/'source';source.mkdir()
+    original='<body><p id="fixture-events">[]</p><button onclick="alert(1)">Go</button></body>'
+    (source/'dialogs.html').write_text(original)
+    profile=tmp_path/'fixture-profile';profile.mkdir()
+    copied=FixtureInstrumentation.prepare(profile,source/'dialogs.html')
+    assert copied!=source/'dialogs.html' and (source/'dialogs.html').read_text()==original
+    assert 'dialog_opened' in copied.read_text() and 'Reflect.apply(original,this,args)' in copied.read_text()
+    manager=Mock();manager.get_window_bounds.return_value=(0,0,1920,1080)
+    manager.get_work_area.return_value=(0,0,1920,1080)
+    instrumentation=FixtureInstrumentation(123,456,manager=manager)
+    manager.set_window_bounds.assert_called_once_with(123,0,0,1484,1080,pids={456})
+    instrumentation.step(2)
+    records=instrumentation.records([{'id':'fixture-events','value':json.dumps([{'event':'dialog_opened','dialog_type':'alert','ms':1.25}])}])
+    assert records==[{'event':'dialog_opened','dialog_type':'alert','ms':1.25,'step':2}]
+    assert instrumentation.records([]) is None
+    instrumentation.close()
+
+
+def test_fixture_dialog_wrapper_records_before_original_without_handling():
+    import shutil,subprocess
+    from benchmark.hud_live import FixtureInstrumentation
+    node=shutil.which('node')
+    if not node:pytest.skip('Node unavailable for isolated DOM fake')
+    script="""
+const output={textContent:'[]'},calls=[];
+global.document={getElementById:()=>output,addEventListener:()=>{}};
+global.performance={now:()=>3.75};global.window={};
+for(const kind of ['alert','confirm','prompt']) window[kind]=function(...args) {
+ const rows=JSON.parse(output.textContent);
+ if(rows.at(-1).event!=='dialog_opened'||rows.at(-1).dialog_type!==kind)throw Error('missing before dialog');
+ calls.push({kind,receiver:this===window,args});return kind==='confirm'?false:undefined;
+};
+"""+'('+FixtureInstrumentation.SCRIPT+')();'+"""
+window.alert('private-message');const answer=window.confirm('confirm');window.prompt('prompt','private-default');
+process.stdout.write(JSON.stringify({records:JSON.parse(output.textContent),calls,answer}));
+"""
+    result=subprocess.run([node,'-e',script],capture_output=True,text=True,encoding='utf-8',check=True)
+    data=json.loads(result.stdout)
+    assert [row['dialog_type'] for row in data['records']]==['alert','confirm','prompt']
+    assert all(row['event']=='dialog_opened' and row['ms']==3.75 for row in data['records'])
+    assert all(call['receiver'] for call in data['calls']) and data['answer'] is False
+    assert data['calls'][0]['args']==['private-message']
+    assert 'private' not in json.dumps(data['records'])
+
+
+def test_all_shipped_fixtures_use_value_free_canonical_logger():
+    from benchmark.hud_live import SPEC,FixtureInstrumentation
+    paths=list((SPEC.parent/'fixtures').glob('*.html'))
+    assert len(paths)>=28
+    for path in paths:
+        source=path.read_text(encoding='utf-8')
+        assert source.count('<script>('+FixtureInstrumentation.SCRIPT+')();</script>')==1,path.name
+        assert 'id="fixture-events">[]</p>' in source,path.name
+        assert 'const values={}' not in source,path.name
+    assert '.value' not in FixtureInstrumentation.SCRIPT
+
+
+def test_uia_fixture_readback_prefers_full_text_over_truncated_value(monkeypatch):
+    import sys
+    from contextlib import nullcontext
+    from types import SimpleNamespace as NS
+    from unittest.mock import Mock
+    from benchmark.hud_live import WindowsAdapter,fixture_log,registry_evidence
+    records=[{'event':'input','dom_id':'name','type':'text','target':'name','ms':i} for i in range(600)]
+    full=json.dumps(records)
+    text=Mock(return_value=full)
+    node=NS(Name='사건 기록',ControlTypeName='TextControl',AutomationId='fixture-events',
+        GetValuePattern=lambda:NS(Value=full[:100]),GetTextPattern=lambda:NS(DocumentRange=NS(GetText=text)),GetChildren=lambda:[])
+    monkeypatch.setitem(sys.modules,'uiautomation',NS(UIAutomationInitializerInThread=nullcontext,ControlFromHandle=lambda hwnd:node))
+    desktop=WindowsAdapter();desktop.hwnd=123;desktop.verify_window=Mock()
+    rows=desktop.read();text.assert_called_once_with(-1)
+    assert rows[0]['value']==full and fixture_log(rows)==records
+    adapter=NS(observed_rows=rows,initial=[],events=[],snapshots=[],last_metrics={},desktop=desktop)
+    registry_evidence({'id':'S01','checks':[]},adapter,[])
+    assert adapter.observations['fixture_log']==records
+    assert adapter.observations['timings']['fixture_log_events']==['input']
+
+
+def test_hud_window_observations_union_start_end_and_keep_unknown(monkeypatch):
+    from types import SimpleNamespace as NS
+    from benchmark.hud_live import HTTPAdapter,registry_evidence
+    from unittest.mock import Mock
+    adapter=HTTPAdapter('fake',desktop=Mock())
+    adapter.request=Mock(return_value={'hud_hwnds':[22,11,22]})
+    assert adapter.read_hud_hwnds()==[11,22]
+    adapter.request.assert_called_once_with('/api/state')
+    adapter.request.return_value={}
+    assert adapter.read_hud_hwnds() is None
+    obs_adapter=NS(observed_rows=[],initial=[],events=[],snapshots=[],last_metrics={},
+                   hud_hwnds_start=[11],hud_hwnds_end=[22])
+    registry_evidence({'id':'S03','checks':[]},obs_adapter,[])
+    assert obs_adapter.observations['hud_hwnds']==[11,22]
+    assert obs_adapter.observations['timings']['hud_hwnds_start']==[11]
+    assert obs_adapter.observations['timings']['hud_hwnds_end']==[22]
+    obs_adapter.hud_hwnds_end=None
+    registry_evidence({'id':'S03','checks':[]},obs_adapter,[])
+    assert obs_adapter.observations['hud_hwnds'] is None
+
+
+@pytest.mark.parametrize('records,expected',[(None,None),([],False),([{'event':'dialog_opened','dialog_type':'alert','ms':9.5}],True)])
+def test_dialog_observation_is_explicit_and_missing_stays_unknown(records,expected):
+    from types import SimpleNamespace as NS
+    from benchmark.hud_live import registry_evidence
+    rows=[] if records is None else [{'id':'fixture-events','value':json.dumps(records)}]
+    adapter=NS(observed_rows=rows,initial=[],events=[],snapshots=[],last_metrics={})
+    registry_evidence({'id':'S10','checks':[]},adapter,[])
+    assert adapter.observations['timings']['fixture_dialog_opened'] is expected
+    assert adapter.observations['clicks']==records
 
 
 def test_dry_run_has_no_lease_adapter_or_artifacts(tmp_path,monkeypatch,capsys):

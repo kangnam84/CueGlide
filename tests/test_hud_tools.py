@@ -17,6 +17,130 @@ class Overlay:
     def hide(self): self.rect=None
     def flush(self,timeout=2.0): return True
 
+def test_foreground_restore_retries_attach_and_reports_failure_stage(monkeypatch):
+    import pytest
+    from types import SimpleNamespace
+    import cueglide.hud.tools as module
+    monkeypatch.setattr(module.time,'sleep',lambda delay:None)
+    for mode in ('recover','refused','mismatch'):
+        state={'fg':2,'attempts':0}; attached=[]
+        def restore(hwnd):
+            state['attempts']+=1
+            if mode=='recover' and state['attempts']==2: state['fg']=hwnd
+            return mode!='refused'
+        user=SimpleNamespace(GetForegroundWindow=lambda:state['fg'],GetAncestor=lambda hwnd,flag:hwnd,IsIconic=lambda hwnd:False,GetWindowThreadProcessId=lambda hwnd,pid:hwnd+10,AttachThreadInput=lambda a,b,on:attached.append(on) or True,BringWindowToTop=lambda hwnd:None,SetForegroundWindow=restore)
+        desktop=module.Desktop(); desktop._win_api=SimpleNamespace(user=user,kernel=SimpleNamespace(GetCurrentThreadId=lambda:1))
+        monkeypatch.setattr(desktop,'_foreground_belongs',lambda hwnd:state['fg']==hwnd)
+        if mode=='recover': desktop._foreground(1)
+        else:
+            with pytest.raises(module.DesktopError) as error: desktop._foreground(1)
+            assert error.value.values['reason_code']==('set_foreground_refused' if mode=='refused' else 'foreground_mismatch')
+        assert state['attempts']==2 and attached.count(True)==attached.count(False)
+
+def test_native_verification_accepts_real_plain_and_combo_targets(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    from contextlib import nullcontext
+    from cueglide import windows
+    import cueglide.hud.tools as module
+    plain=windows.Target('plain','이름','Edit',(0,0,10,10))
+    combo=windows.ComboTarget('combo','지역','ComboBox',(10,0,20,10),aliases=('서울',))
+    secret=windows.ComboTarget('secret','비밀번호','Edit',(20,0,30,10),protected=True)
+    def node(name,role,target=None,children=()):
+        return SimpleNamespace(Name=name,ControlTypeName=role,GetChildren=lambda:list(children),target=target,GetValuePattern=lambda:SimpleNamespace(Value='서울'))
+    children=[node('이름','EditControl',plain),node('지역','ComboBoxControl',combo),node('비밀번호','EditControl',secret)]
+    document=node('form','DocumentControl',children=children)
+    chrome_reads=[]
+    chrome=node('Favorites','PaneControl'); chrome.GetChildren=lambda:chrome_reads.append(True) or []
+    root=node('Edge','WindowControl',children=[document,chrome])
+    root.NativeWindowHandle=1
+    traversal=[]
+    def wire(parent,children):
+        parent.IsPassword=False
+        parent.GetFirstChildControl=lambda:traversal.append(parent.Name) or (children[0] if children else None)
+        for index,child in enumerate(children):
+            child.IsPassword=False; child.GetParentControl=lambda parent=parent:parent
+            child.GetNextSiblingControl=lambda index=index,children=children:children[index+1] if index+1<len(children) else None
+            if not hasattr(child,'GetFirstChildControl'): child.GetFirstChildControl=lambda:None
+    wire(root,[document,chrome]); wire(document,children); root.GetParentControl=lambda:None
+    monkeypatch.setitem(sys.modules,'uiautomation',SimpleNamespace(UIAutomationInitializerInThread=nullcontext,ControlFromHandle=lambda hwnd:root,GetFocusedControl=lambda:children[0],ControlFromPoint=lambda x,y:children[min(2,x//10)]))
+    monkeypatch.setattr(windows,'_window',lambda hwnd:('identity','bounds'))
+    monkeypatch.setattr(windows,'_pid',lambda hwnd:10)
+    monkeypatch.setattr(windows,'_target',lambda node,window,page,**kw:node.target)
+    monkeypatch.setattr(windows,'_title',lambda hwnd:'Practice')
+    monkeypatch.setattr(module,'_dialog_node',lambda node,**kwargs:False)
+    monkeypatch.setattr(module,'_descendant_dialog',lambda root:None)  # isolate discovery reuse from independent modal scan
+    desktop=module.Desktop(); lookups=[]
+    monkeypatch.setattr(desktop,'_api',lambda:None)
+    monkeypatch.setattr(desktop,'_image',lambda api,hwnd:lookups.append(hwnd) or 'msedge.exe')
+    monkeypatch.setattr(desktop,'_foreground_belongs',lambda hwnd:True)
+    monkeypatch.setattr(desktop,'verification_point',lambda hwnd,rect:None)
+    for _ in range(2):
+        found=desktop.snapshot(1); visits=len(traversal)
+        snapshot=desktop.verification_snapshot(1)
+        assert {target.key for target in found}==set(snapshot['controls'])
+        assert len(traversal)==visits  # checkpoint reuses this tool's discovery
+        assert snapshot['controls']['plain']['value']=='서울'
+        assert snapshot['controls']['combo']['value']=='서울'
+        assert snapshot['controls']['secret']['value'] is None
+        selected=desktop.verification_snapshot(1,keys={'plain'})
+        assert set(selected['controls'])=={'plain'} and len(traversal)==visits
+    assert lookups==[1] and not chrome_reads
+    monkeypatch.setattr(desktop,'verification_point',lambda hwnd,rect:'occluded_by_hud')
+    import uiautomation as auto
+    monkeypatch.setattr(auto,'ControlFromPoint',lambda *args:(_ for _ in ()).throw(AssertionError('must use cached element')))
+    covered=desktop.verification_snapshot(1,keys={'plain','combo'})
+    assert set(covered['controls'])=={'plain','combo'} and not covered['reasons']
+
+def test_verification_exception_trace_has_class_only():
+    desktop=VerifiedDesktop(); tools=Tools(desktop); events=[]; tools.begin_verification(events.append)
+    def fail(hwnd): raise AttributeError('private exception content')
+    desktop.verification_snapshot=fail
+    result=tools.run('type_text',{'text':'test'},{'window':{'hwnd':1,'app':'chrome'}})
+    assert not result['ok']
+    assert events[-1]['reason_code']=='exception:AttributeError'
+    assert 'private exception content' not in str(events)
+
+def test_edge_tab_modal_discovery_and_visible_text():
+    from types import SimpleNamespace
+    from cueglide.hud.tools import _dialog_node,_descendant_dialog,_dialog_description
+    text=SimpleNamespace(Name='도깨비 테스트 대화상자',ControlTypeName='TextControl',IsPassword=False)
+    dialog=SimpleNamespace(Name='example.invalid says',ControlTypeName='PaneControl',ClassName='',IsDialog=False,LocalizedControlType='창',GetChildren=lambda:[text],GetFirstChildControl=lambda:None,GetNextSiblingControl=lambda:None)
+    root=SimpleNamespace(Name='Edge',ControlTypeName='WindowControl',ClassName='',IsDialog=False,GetFirstChildControl=lambda:dialog)
+    assert _descendant_dialog(root) is dialog
+    assert _dialog_description(dialog,'Edge')=='도깨비 테스트 대화상자'
+    heading=SimpleNamespace(Name='이 페이지에는…',ControlTypeName='TextControl',IsPassword=False)
+    dialog.Name='대화상자'; dialog.GetChildren=lambda:[heading,text]
+    assert _dialog_description(dialog,'Edge')=='도깨비 테스트 대화상자'
+    del dialog.GetChildren
+    dialog.Name='이 페이지에는'; dialog.GetFirstChildControl=lambda:heading
+    heading.GetNextSiblingControl=lambda:text; text.GetNextSiblingControl=lambda:None
+    assert _dialog_description(dialog,'Edge')=='도깨비 테스트 대화상자'
+    for properties in ({'IsDialog':True},{'LocalizedControlType':'대화 상자'},{'GetWindowPattern':lambda:SimpleNamespace(IsModal=True)}):
+        node=SimpleNamespace(Name='Notice',ControlTypeName='PaneControl',ClassName='',**properties)
+        assert _dialog_node(node)
+    assert _dialog_node(SimpleNamespace(Name='Alert',ControlTypeName='WindowControl',ClassName=''),browser_child=True)
+
+def test_exact_edge_window_pane_tab_modal_shape():
+    from types import SimpleNamespace
+    from cueglide.hud.tools import _descendant_dialog
+    dialog=SimpleNamespace(Name='이 페이지에는…',ControlTypeName='WindowControl',LocalizedControlType='대화 상자',IsDialog=True,GetChildren=lambda:[])
+    pane=SimpleNamespace(Name='도깨비 연습 dialogs - Microsoft Edge',ControlTypeName='PaneControl',GetChildren=lambda:[dialog])
+    root=SimpleNamespace(Name='도깨비 연습 dialogs - InPrivate',ControlTypeName='WindowControl',GetChildren=lambda:[pane])
+    assert _descendant_dialog(root) is dialog
+
+def test_native_click_allows_unbound_field_and_reports_surface_reason(monkeypatch):
+    import pytest
+    from cueglide import windows
+    from cueglide.hud.tools import Desktop,DesktopError
+    desktop=Desktop(); checks=[]
+    monkeypatch.setattr(desktop,'ensure_input_ready',lambda hwnd,allow_unbound=False:checks.append(allow_unbound))
+    monkeypatch.setattr(desktop,'_foreground_belongs',lambda hwnd:True)
+    monkeypatch.setattr(desktop,'verification_point',lambda hwnd,rect:None)
+    monkeypatch.setattr(windows,'click',lambda *args:(_ for _ in ()).throw(RuntimeError('private details')))
+    with pytest.raises(DesktopError) as error: desktop.click(1,Target('a','이름','Edit',(0,0,10,10)))
+    assert checks==[True] and error.value.values['reason_code']=='click_surface_or_identity'
+
 class VerifiedDesktop(FakeDesktop):
     def __init__(self):
         super().__init__(); self.value=''; self.dialogs=[]; self.snapshots=0
@@ -25,6 +149,125 @@ class VerifiedDesktop(FakeDesktop):
         self.snapshots+=1
         return {'title':'Chrome','url':'https://example.invalid','foreground':True,'dialogs':list(self.dialogs),'controls':{'a':{'name':'이름','role':'Edit','rect':(0,0,10,10),'value':self.value,'toggle':None}}}
     def type_text(self,hwnd,text,target=None,replace=False): self.value=text
+
+def test_offscreen_scroll_revalidates_before_click_and_refuses_identity_change():
+    from cueglide.windows import ComboTarget
+    for mismatch in (False,True):
+        desktop=VerifiedDesktop(); order=[]
+        old=ComboTarget('a','이름','Edit',(0,900,10,910),offscreen=True,runtime_id=(1,2))
+        fresh=ComboTarget('other' if mismatch else 'a','이름','Edit',(0,0,10,10),runtime_id=(1,2))
+        desktop.scroll_target=lambda hwnd,target:order.append(('scroll',target.key)) or fresh
+        desktop.click=lambda hwnd,target:order.append(('click',target.key)) or 'clicked'
+        tools=Tools(desktop); tools.targets['a']=old
+        result=tools.run('click',{}, {'window':{'hwnd':1,'app':'chrome'},'target_id':'a'})
+        assert order[0]==('scroll','a')
+        assert result['ok'] is (not mismatch)
+        assert order==[('scroll','a')] if mismatch else order==[('scroll','a'),('click','a')]
+
+def test_native_scroll_uses_cached_node_and_fresh_shared_snapshot(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    from contextlib import nullcontext
+    from cueglide import windows
+    import cueglide.hud.tools as module
+    old=windows.ComboTarget('a','저장','Button',(0,900,10,910),offscreen=True,runtime_id=(1,2))
+    fresh=windows.ComboTarget('a','저장','Button',(0,0,10,10),runtime_id=(1,2))
+    element=object(); seen=[]; desktop=module.Desktop(); desktop._cache_elements(1,{'a':element})
+    monkeypatch.setitem(sys.modules,'uiautomation',SimpleNamespace(UIAutomationInitializerInThread=nullcontext,ControlFromHandle=lambda hwnd:None))
+    monkeypatch.setattr(desktop,'_ensure_input_window',lambda hwnd:None)
+    monkeypatch.setattr(module,'_descendant_dialog',lambda root:None)
+    monkeypatch.setattr(desktop,'snapshot',lambda hwnd:seen.append('snapshot') or [fresh])
+    def scroll(target,*,element):
+        assert element is desktop._elements_for(1)['a'] and target is old
+        seen.append('scroll'); return fresh.rect
+    monkeypatch.setattr(windows,'scroll_into_view',scroll)
+    assert desktop.scroll_target(1,old) is fresh and seen==['scroll','snapshot']
+
+def test_native_element_cache_reresolves_in_acting_thread(monkeypatch):
+    import sys
+    import threading
+    from types import SimpleNamespace
+    from contextlib import nullcontext
+    from cueglide import windows
+    import cueglide.hud.tools as module
+    desktop=module.Desktop(); created=[]; failures=[]; used=[]; scrolled=[False]
+    old=windows.ComboTarget('a','확인','Button',(70,4530,155,4555),offscreen=True,runtime_id=(1,2))
+    fresh=windows.ComboTarget('a','확인','Button',(70,100,155,125),runtime_id=(1,2))
+    class Element:
+        def __init__(self): self.owner=threading.get_ident()
+        @property
+        def AutomationId(self):
+            assert self.owner==threading.get_ident()
+            used.append(self.owner); return 'confirm'
+    def snapshot(hwnd,*,page,elements):
+        node=Element(); created.append(node); elements['a']=node
+        return [fresh if scrolled[0] else old]
+    def scroll(target,*,element):
+        assert element.owner==threading.get_ident() and element is not created[0]
+        scrolled[0]=True; return fresh.rect
+    monkeypatch.setattr(windows,'snapshot',snapshot)
+    monkeypatch.setattr(windows,'scroll_into_view',scroll)
+    monkeypatch.setitem(sys.modules,'uiautomation',SimpleNamespace(UIAutomationInitializerInThread=nullcontext,ControlFromHandle=lambda hwnd:None))
+    monkeypatch.setattr(module,'_descendant_dialog',lambda root:None)
+    monkeypatch.setattr(desktop,'_ensure_input_window',lambda hwnd:None)
+    desktop.snapshot(1); original=desktop._elements_for(1)['a']
+    def act():
+        try:
+            assert desktop.automation_id_for(1,'a')=='confirm'
+            assert desktop._uia_cache.windows[1]['thread_id']==threading.get_ident()
+            assert desktop.scroll_target(1,old)==fresh
+        except BaseException as exc: failures.append(exc)
+    thread=threading.Thread(target=act); thread.start(); thread.join(3)
+    assert not thread.is_alive() and not failures and len(created)==3
+    assert used==[thread.ident] and desktop._elements_for(1)['a'] is original
+
+def test_scroll_rebases_observed_rect_before_precheck_and_reports_exception():
+    from cueglide.windows import ComboTarget
+    for raises in (False,True):
+        desktop=VerifiedDesktop(); order=[]
+        old=ComboTarget('a','이름','Edit',(60,4580,145,4605),offscreen=True,runtime_id=(1,2))
+        fresh=ComboTarget('a','이름','Edit',(0,0,10,10),runtime_id=(1,2))
+        tools=Tools(desktop); events=[]; tools.begin_verification(events.append); tools.targets['a']=old
+        baseline=desktop.verification_snapshot(1); baseline['controls']['a']['rect']=old.rect; tools._observed[1]=baseline
+        def scroll(hwnd,target):
+            order.append('scroll')
+            if raises: raise AttributeError('private details')
+            return fresh
+        desktop.scroll_target=scroll
+        snapshot=desktop.verification_snapshot
+        desktop.verification_snapshot=lambda hwnd:order.append('verify') or snapshot(hwnd)
+        desktop.click=lambda hwnd,target:order.append('click')
+        result=tools.run('click',{}, {'window':{'hwnd':1,'app':'chrome'},'target_id':'a'})
+        if raises:
+            assert result['reason_code']=='scroll_failed' and events[-1]['reason_code']=='scroll_failed'
+            assert result['exception_code']=='exception:AttributeError'
+            assert order==['scroll'] and 'private details' not in str(events)+str(result)
+        else: assert result['ok'] and order==['scroll','verify','click','verify']
+
+def test_verification_identity_reasons_and_vision_without_uia_key():
+    for reason in ('missing','name','role','rect','dialog','foreground','occluded_by_hud'):
+        desktop=VerifiedDesktop(); original=desktop.verification_snapshot
+        def snapshot(hwnd):
+            data=original(hwnd)
+            if reason=='missing': data['controls']={}
+            elif reason=='dialog': data['dialogs']=['Dialog']
+            elif reason=='foreground': data['foreground']=False
+            elif reason=='occluded_by_hud': data['reasons']={'a':reason}
+            else: data['controls']['a'][reason]={'name':'Changed','role':'Button','rect':(50,50,60,60)}[reason]
+            return data
+        desktop.verification_snapshot=snapshot
+        tools=Tools(desktop); tools.targets['a']=Target('a','이름','Edit',(0,0,10,10)); events=[]; tools.begin_verification(events.append)
+        result=tools.run('type_text',{'text':'test'},{'window':{'hwnd':1,'app':'chrome'},'target_id':'a'})
+        assert not result['ok'] and events[-1]['reason_code']==reason
+        assert len(events[-1]['changed'])==len(set(events[-1]['changed']))
+    desktop=VerifiedDesktop(); desktop.verification_point=lambda hwnd,rect:None
+    def forbidden_scroll(*args): raise AssertionError('Coordinate target must not use UIA scroll')
+    desktop.target_needs_scroll=forbidden_scroll; desktop.scroll_target=forbidden_scroll
+    tools=Tools(desktop); tools.targets['vision:a']=Target('vision:a','이름 입력창','Button',(0,0,10,10)); tools.vision_targets['vision:a']={}
+    tools._run=lambda *args:{'ok':True,'say':'clicked'}
+    events=[]; tools.begin_verification(events.append)
+    assert tools.run('click',{}, {'window':{'hwnd':1,'app':'chrome'},'target_id':'vision:a'})['ok']
+    assert next(e for e in events if e['phase']=='pre')['ok']
 
 def test_continuous_verification_detects_external_change_and_dialog():
     for drift in ('value','dialog'):
@@ -53,6 +296,35 @@ def test_chunk_typing_stops_after_first_mismatching_chunk():
     with pytest.raises(RuntimeError): verified_literal(node,'abcdefghijklmnopqrstuvwxyz',lambda:None,lambda unit:None,emit=events.append)
     assert writes==['abcdefgh','abcdefghijklmnop']
     assert events[0]['phase']=='chunk' and events[0]['ok']
+
+def test_native_chunk_path_reads_each_prefix_and_emits_fractional_ms(monkeypatch):
+    from types import SimpleNamespace
+    import cueglide.hud.tools as module
+    clock=[0.0]; reads=[]; events=[]
+    pattern=SimpleNamespace(Value='',IsReadOnly=False)
+    pattern.SetValue=lambda value:setattr(pattern,'Value',value)
+    node=SimpleNamespace(GetValuePattern=lambda:pattern,ControlTypeName='EditControl',IsMultiline=False)
+    def read(control):
+        assert control is node
+        reads.append(pattern.Value); clock[0]+=.00275
+        return pattern.Value
+    monkeypatch.setattr(module,'_read_control_text',read)
+    monkeypatch.setattr(module.time,'perf_counter',lambda:clock[0])
+    module.verified_literal(node,'abcdefghijklmnopq',lambda:None,lambda unit:None,emit=events.append)
+    assert len(events)==3 and all(event['ok'] for event in events)
+    assert all(isinstance(event['ms'],float) and event['ms']==2.75 for event in events)
+    assert all(prefix in reads for prefix in ('abcdefgh','abcdefghijklmnop','abcdefghijklmnopq'))
+
+def test_tools_preserves_native_chunk_timing_in_event_bridge():
+    desktop=VerifiedDesktop(); tools=Tools(desktop); events=[]; tools.begin_verification(events.append)
+    def write(hwnd,text,target=None):
+        desktop.value=text
+        desktop.verify_emit({'phase':'chunk','ok':True,'changed':[],'ms':2.75})
+    desktop.type_text=write
+    context={'window':{'hwnd':1,'app':'chrome'}}
+    assert tools.run('find',{'query':'이름'},context)['ok']
+    assert tools.run('type_text',{'text':'Alice'},context)['ok']
+    assert next(event for event in events if event['phase']=='chunk')['ms']==2.75
 
 def test_verification_fake_latency_budget():
     import statistics,time
@@ -458,7 +730,7 @@ def test_snapshot_uses_browser_page_controls(monkeypatch):
     calls=[]
     monkeypatch.setattr(windows,'snapshot',lambda hwnd,**kwargs:calls.append((hwnd,kwargs)) or [])
     Desktop().snapshot(7)
-    assert calls==[(7,{'page':True})]
+    assert calls==[(7,{'page':True,'elements':{}})]
 
 def test_platform_app_list_and_error_detail():
     from cueglide.hud.tools import app_names,canonical_app

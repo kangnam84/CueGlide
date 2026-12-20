@@ -340,3 +340,9 @@ def test_verification_error_messages():
         for key in ('server.error.verification_changed', 'server.error.verification_unavailable'):
             assert values[key].strip(), (lang, key)
             assert not re.findall(r'\{\w+\}', values[key]), (lang, key)
+
+
+def test_ambiguous_target_message():
+    for lang, values in MESSAGES.items():
+        assert values['server.error.ambiguous'].strip(), lang
+        assert not re.findall(r'\{\w+\}', values['server.error.ambiguous']), lang

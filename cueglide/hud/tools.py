@@ -32,6 +32,7 @@ import re
 from pathlib import Path
 I18N_PATH = Path(__file__).parent / 'i18n' / 'messages.json'
 FALLBACK = {
+    'server.error.ambiguous':'대상이 여러 개입니다. 먼저 구역이나 대상 이름으로 하나를 선택해 주세요.',
     'server.error.partial_input':'일부만 입력되었습니다. 현재 값: {readback}. 기존 내용을 덮어쓰는 승인을 받은 뒤 전체 선택 후 다시 입력하세요.',
     'server.agent.not_performed':'아직 실행하지 않았습니다. {reason}',
     'server.error.context_health':'대화 요약을 만들지 못해 원문을 유지했습니다. 새 세션을 열어 이어서 요청하세요.',
@@ -331,6 +332,8 @@ class DesktopError(RuntimeError):
     def __init__(self, code, **values): self.code=code; self.values=values
 
 ERRORS = {
+    'surface':'화면이나 포커스 상태를 검증하지 못했습니다.',
+    'ambiguous':'대상을 하나로 선택해 주세요.',
     'partial_input':'일부만 입력되었습니다.',
     'window_query_mismatch':'요청한 창 이름이 이전 전경 창과 다릅니다.',
     'find_first':'먼저 find로 대상을 찾으세요.',
@@ -401,10 +404,14 @@ def _read_control_text(node):
 def verified_literal(node,text,check,send_unicode,replace=False,emit=None):
     before=_read_control_text(node)
     observed=before; insertion=None; base=None
+    verification_started=time.perf_counter()
     def unchanged():
+        nonlocal verification_started
+        verification_started=time.perf_counter()
         if _read_control_text(node)!=observed: raise DesktopError('input_unverified')
     def chunk(prefix):
-        nonlocal observed,insertion,base
+        nonlocal observed,insertion,base,verification_started
+        verification_started=time.perf_counter()
         check(); actual=_read_control_text(node)
         if insertion is None and isinstance(actual,str):
             if actual==prefix: insertion=0; base=''
@@ -412,12 +419,12 @@ def verified_literal(node,text,check,send_unicode,replace=False,emit=None):
                 offset=actual.find(prefix)
                 if offset>=0 and actual[:offset]+actual[offset+len(prefix):]==before: insertion=offset; base=before
         ok=insertion is not None and actual==base[:insertion]+prefix+base[insertion:]
-        if emit: emit({'phase':'chunk','ok':ok,'changed':[] if ok else ['입력 필드']})
+        if emit: emit({'phase':'chunk','ok':ok,'changed':[] if ok else ['입력 필드'],'ms':round(max(0.0,(time.perf_counter()-verification_started)*1000),6)})
         if not ok: raise DesktopError('input_unverified')
         observed=actual
     try: route=type_literal(node,text,check,send_unicode,replace=replace,chunk_check=chunk,chunk_before=unchanged)
     except Exception:
-        if emit: emit({'phase':'chunk','ok':False,'changed':['입력 필드']})
+        if emit: emit({'phase':'chunk','ok':False,'changed':['입력 필드'],'ms':round(max(0.0,(time.perf_counter()-verification_started)*1000),6)})
         raise
     # UIA providers can update asynchronously; only observe, never resend.
     deadline=time.monotonic()+.5
@@ -430,49 +437,79 @@ def verified_literal(node,text,check,send_unicode,replace=False,emit=None):
         if time.monotonic()>=deadline: raise DesktopError('input_unverified')
         time.sleep(.025)
 
-def _dialog_node(node):
-    if getattr(node,'ControlTypeName','') not in ('WindowControl','PaneControl','GroupControl','CustomControl'): return False
+def _dialog_node(node,browser_child=False):
+    for getter in (lambda:getattr(node,'IsDialog',False),lambda:node.GetPropertyValue(30174)):
+        try:
+            if getter() in (True,1): return True
+        except Exception: pass
     try:
-        if getattr(node,'IsDialog',False) is True: return True
+        localized=_window_text(getattr(node,'LocalizedControlType',''))
+        if any(word in localized for word in ('dialog','대화 상자','대화상자','ダイアログ','对话框')): return True
+    except Exception: pass
+    try:
+        if bool(getattr(node,'IsDialog',False)): return True
         if str(getattr(node,'AriaRole','')).lower() in ('dialog','alertdialog'): return True
         if 'dialog' in str(getattr(node,'ClassName','')).lower(): return True
+        localized=_window_text(getattr(node,'LocalizedControlType',''))
+        if any(word in localized for word in ('dialog','대화 상자','대화상자','ダイアログ','对话框')): return True
     except Exception: pass
-    try: return node.GetWindowPattern().IsModal is True
+    role=getattr(node,'ControlTypeName','')
+    if role not in ('WindowControl','PaneControl','GroupControl','CustomControl'): return False
+    name=_window_text(getattr(node,'Name',''))
+    if re.search(r'\bsays\b|의 메시지|からのメッセージ|显示|提示',name): return True
+    if browser_child and role=='WindowControl' and getattr(node,'ClassName','') not in ('Chrome_RenderWidgetHostHWND','Chrome Legacy Window'): return True
+    try: return bool(node.GetWindowPattern().IsModal)
     except Exception: return False
 
 
 def _dialog_description(node,fallback):
     def clean(value): return ''.join(c for c in str(value) if c.isprintable())[:160]
+    name=''
     try:
         name=clean(node.Name)
-        if name and name!=clean(fallback): return name
+        generic=lambda value: bool(re.search(r'\bsays\b|의 메시지|이 페이지에는|이 페이지의 내용|からのメッセージ|显示|提示|^대화\s*상자$|^dialog$',value,re.I))
+        if name and name!=clean(fallback) and not generic(name): return name
         # Only inspect this dialog's short text, never the surrounding page.
         pending=[node]; visited=[]
         for _ in range(5):
             children=[]
             for parent in pending[:12]:
                 visited.append(parent)
-                try: children.extend(parent.GetChildren()[:12])
-                except Exception: pass
-            for child in children[:24]:
+                try: children.extend(parent.GetChildren()[:32])
+                except Exception:
+                    try:
+                        child=parent.GetFirstChildControl()
+                        for _ in range(32):
+                            if not child: break
+                            children.append(child); child=child.GetNextSiblingControl()
+                    except Exception: pass
+            for child in children[:64]:
                 if getattr(child,'IsPassword',False): continue
                 if getattr(child,'ControlTypeName','') not in ('TextControl','DocumentControl'): continue
                 text=clean(getattr(child,'Name',''))
-                if text and text!=clean(fallback): return text
-            pending=children[:12]
+                if text and text!=clean(fallback) and not generic(text): return text
+            pending=children[:32]
     except Exception: pass
-    return clean(fallback)
+    return name or clean(fallback)
 
 
 def _descendant_dialog(root):
     """Bounded metadata-only search; page text is read only inside a dialog."""
-    pending=[(root,0)]; retained=[]; deadline=time.monotonic()+.2
-    while pending and len(retained)<128 and time.monotonic()<deadline:
+    pending=[(root,0)]; retained=[]
+    while pending and len(retained)<256:
         node,depth=pending.pop(0); retained.append(node)
-        if _dialog_node(node): return node
-        if depth>=8 or getattr(node,'IsPassword',False): continue
-        try: pending.extend((child,depth+1) for child in node.GetChildren()[:24])
-        except Exception: pass
+        if _dialog_node(node,browser_child=node is not root): return node
+        if depth>=4 or getattr(node,'IsPassword',False): continue
+        if getattr(node,'ControlTypeName','') in ('TextControl','EditControl','ButtonControl','HyperlinkControl','ImageControl'): continue
+        try:
+            children=node.GetChildren()
+            pending.extend((child,depth+1) for child in children)
+        except Exception:
+            child=node.GetFirstChildControl(); siblings=0
+            while child and siblings<256:
+                pending.append((child,depth+1)); child=child.GetNextSiblingControl(); siblings+=1
+            if child: raise RuntimeError('modal_probe_incomplete')
+    if pending: raise RuntimeError('modal_probe_incomplete')
     return None
 
 
@@ -521,28 +558,87 @@ def _inside(rect,roi):
     return roi is None or (roi[0]<=rect[0]<rect[2]<=roi[2] and roi[1]<=rect[1]<rect[3]<=roi[3])
 
 class Desktop:
+    def __init__(self):
+        self._uia_cache=threading.local()
+    def _cache_elements(self,hwnd,elements):
+        cache=getattr(self._uia_cache,'windows',{})
+        cache[hwnd]={'thread_id':threading.get_ident(),'elements':elements}
+        self._uia_cache.windows=cache
+    def _elements_for(self,hwnd):
+        entry=getattr(self._uia_cache,'windows',{}).get(hwnd)
+        if entry is None or entry['thread_id']!=threading.get_ident():
+            self.snapshot(hwnd)
+            entry=getattr(self._uia_cache,'windows',{}).get(hwnd)
+        if entry is None or entry['thread_id']!=threading.get_ident(): raise DesktopError('stale_target')
+        return entry['elements']
     def foreground_hwnd(self): return self._api().user.GetForegroundWindow()
-    def verification_snapshot(self,hwnd):
+    def begin_verification_tool(self): self._verification_recent=None
+    def verification_point(self,hwnd,rect):
+        import ctypes as c
+        from ctypes import wintypes as w
+        from cueglide import windows
+        bounds=w.RECT(); origin=w.POINT()
+        if not windows.user.GetClientRect(c.c_void_p(hwnd),c.byref(bounds)) or not windows.user.ClientToScreen(c.c_void_p(hwnd),c.byref(origin)): return 'rect'
+        if not _inside(rect,(origin.x,origin.y,origin.x+bounds.right,origin.y+bounds.bottom)): return 'rect'
+        hit=windows.user.WindowFromPoint(windows._center(rect))
+        root=windows.user.GetAncestor(hit,2) if hit else 0
+        if root!=hwnd and hit!=hwnd:
+            title=windows._title(root or hit) if hit else ''
+            return 'occluded_by_hud' if title in getattr(self,'verification_hud_titles',{'도깨비 · DOKKAEBI'}) else 'occluded'
+        return None
+    def verification_snapshot(self,hwnd,keys=None):
         import uiautomation as auto
         from cueglide import windows
         from cueglide.dokkaebi import is_address_label
         with auto.UIAutomationInitializerInThread():
-            window=windows._window(hwnd); pending=[(auto.ControlFromHandle(hwnd),False)]; count=0; controls={}; dialogs=[]; url=None
-            browser=canonical_app(self._image(self._api(),hwnd)) in ('chrome','edge')
-            while pending and count<2048:
-                node,in_document=pending.pop(0); count+=1
-                in_document=in_document or getattr(node,'ControlTypeName','')=='DocumentControl'
-                if _dialog_node(node): dialogs.append(str(getattr(node,'Name','Dialog')))
-                target=windows._target(node,window,page=True)
-                if target is not None:
-                    value=None if target.protected else _read_control_text(node)
-                    try: toggle=node.GetTogglePattern().ToggleState
-                    except Exception: toggle=None
-                    controls[target.key]={'name':target.label,'role':target.role,'rect':target.rect,'value':value,'toggle':toggle,'document':in_document or not browser}
-                    if is_address_label(target.label): url=value
-                try: pending.extend((child,in_document) for child in node.GetChildren())
-                except Exception: pass
-            return {'title':windows._title(hwnd),'url':url,'foreground':self._foreground_belongs(hwnd),'dialogs':dialogs,'controls':controls}
+            window=windows._window(hwnd); controls={}; dialogs=[]; url=None
+            process=(hwnd,windows._pid(hwnd))
+            cached=getattr(self,'_verification_browser',None)
+            if cached is None or cached[0]!=process:
+                cached=(process,canonical_app(self._image(self._api(),hwnd)) in ('chrome','edge'))
+                self._verification_browser=cached
+            browser=cached[1]
+            if keys is not None: self._elements_for(hwnd)
+            discovered=getattr(self,'_verification_targets',{})
+            if keys is None:
+                recent=getattr(self,'_verification_recent',None)
+                targets=recent[2] if recent and recent[0]==hwnd and time.monotonic()-recent[1]<.5 else self.snapshot(hwnd)
+                self._verification_recent=None
+                discovered[hwnd]={target.key:target for target in targets}; self._verification_targets=discovered
+            else: targets=[discovered.get(hwnd,{})[key] for key in keys if key in discovered.get(hwnd,{})]
+            focused=auto.GetFocusedControl()
+            for _ in range(16):
+                if not focused: break
+                if _dialog_node(focused): dialogs.append(_dialog_description(focused,'대화상자'))
+                try: focused=focused.GetParentControl()
+                except Exception: break
+            dialog=_descendant_dialog(auto.ControlFromHandle(hwnd))
+            if dialog is not None: dialogs.append(_dialog_description(dialog,'대화상자'))
+            dialogs=list(dict.fromkeys(dialogs))
+            reasons={}
+            elements=self._elements_for(hwnd)
+            for target in targets:
+                node=elements.get(target.key)
+                reason=self.verification_point(hwnd,target.rect) if node is None else None
+                if reason: reasons[target.key]=reason
+                if node is None and reason is None: node=auto.ControlFromPoint(*((target.rect[0]+target.rect[2])//2,(target.rect[1]+target.rect[3])//2))
+                matched=None
+                for _ in range(8):
+                    if not node: break
+                    candidate=windows._target(node,window,page=True)
+                    if candidate is not None and candidate.key==target.key: matched=candidate; break
+                    node=node.GetParentControl()
+                if matched is None and keys is not None:
+                    reasons.setdefault(target.key,'missing'); continue
+                actual=matched or target; in_document=not browser; ancestor=node if matched else None
+                for _ in range(24):
+                    if not ancestor: break
+                    if getattr(ancestor,'ControlTypeName','')=='DocumentControl': in_document=True; break
+                    ancestor=ancestor.GetParentControl()
+                value=None if not matched or getattr(actual,'protected',False) or actual.role not in ('Edit','ComboBox','Document') else _read_control_text(node)
+                controls[target.key]={'name':actual.label,'role':actual.role,'rect':actual.rect,'value':value,'toggle':getattr(actual,'toggle',None),'document':in_document}
+                if is_address_label(actual.label): url=value
+            return {'title':windows._title(hwnd),'url':url,'foreground':self._foreground_belongs(hwnd),'dialogs':dialogs,'controls':controls,'reasons':reasons}
     def navigate(self,url,window=None):
         window=window or self.open_app('edge'); hwnd=window['hwnd']
         self.focus_window(window)
@@ -646,22 +742,25 @@ class Desktop:
             raise DesktopError('dialog',title=self._dialog_title(foreground,hwnd))
         if self._foreground_belongs(hwnd) and not u.IsIconic(hwnd): return
         if u.IsIconic(hwnd): u.ShowWindowAsync(hwnd,9)
-        attached=[]
         current=api.kernel.GetCurrentThreadId()
-        try:
-            for handle in (u.GetForegroundWindow(),hwnd):
-                pid=w.DWORD(); tid=u.GetWindowThreadProcessId(handle,c.byref(pid))
-                if tid and tid!=current and tid not in attached and u.AttachThreadInput(current,tid,True): attached.append(tid)
-            u.BringWindowToTop(hwnd); u.SetForegroundWindow(hwnd)
-        finally:
-            for tid in reversed(attached): u.AttachThreadInput(current,tid,False)
-        for _ in range(10):
-            if self._foreground_belongs(hwnd): return
-            time.sleep(.05)
+        accepted=False
+        for attempt in range(2):
+            attached=[]
+            try:
+                for handle in (u.GetForegroundWindow(),hwnd):
+                    pid=w.DWORD(); tid=u.GetWindowThreadProcessId(handle,c.byref(pid))
+                    if tid and tid!=current and tid not in attached and u.AttachThreadInput(current,tid,True): attached.append(tid)
+                u.BringWindowToTop(hwnd); accepted=bool(u.SetForegroundWindow(hwnd))
+            finally:
+                for tid in reversed(attached): u.AttachThreadInput(current,tid,False)
+            for _ in range(5):
+                if self._foreground_belongs(hwnd): return
+                if getattr(self,'cancel_event',None) is not None and self.cancel_event.is_set(): raise RuntimeError()
+                time.sleep(.05)
         foreground=u.GetForegroundWindow()
         if foreground and foreground!=hwnd and u.GetAncestor(foreground,3)==hwnd and windows._pid(foreground)==windows._pid(hwnd):
             raise DesktopError('dialog',title=self._dialog_title(foreground,hwnd))
-        raise DesktopError('foreground')
+        raise DesktopError('foreground',reason_code='foreground_mismatch' if accepted else 'set_foreground_refused')
     def open_app(self, name):
         from cueglide import launch, windows
         if name not in APPS: raise ValueError()
@@ -690,8 +789,51 @@ class Desktop:
     def focus_window(self, window): self._foreground(window['hwnd'])
     def snapshot(self, hwnd):
         from cueglide import windows
-        result=windows.snapshot(hwnd,page=True); self.target_aliases={t.key:list(getattr(t,'aliases',())) for t in result}
+        elements={}; result=_supported(windows.snapshot,hwnd,page=True,elements=elements); self.target_aliases={t.key:list(getattr(t,'aliases',())) for t in result}
+        self._cache_elements(hwnd,elements)
+        self._verification_recent=(hwnd,time.monotonic(),result)
+        discovered=getattr(self,'_verification_targets',{}); discovered[hwnd]={t.key:t for t in result}; self._verification_targets=discovered
         return result
+    def sections_for(self,hwnd,targets):
+        import uiautomation as auto
+        result={}
+        with auto.UIAutomationInitializerInThread():
+            elements=self._elements_for(hwnd)
+            for target in targets:
+                node=elements.get(target.key); labels=[]
+                for _ in range(8):
+                    if node is None: break
+                    try: node=node.GetParentControl()
+                    except Exception: break
+                    if node is None or getattr(node,'ControlTypeName','') in ('WindowControl','DocumentControl'): break
+                    name=str(getattr(node,'Name','')).strip()
+                    if name and name!=target.label and name not in labels: labels.append(name[:120])
+                result[target.key]=labels
+        return result
+    def automation_id_for(self,hwnd,key):
+        import uiautomation as auto
+        with auto.UIAutomationInitializerInThread():
+            node=self._elements_for(hwnd).get(key)
+            return getattr(node,'AutomationId',None) if node is not None else None
+    def target_needs_scroll(self,hwnd,target):
+        if getattr(target,'offscreen',False): return True
+        import uiautomation as auto
+        with auto.UIAutomationInitializerInThread():
+            node=self._elements_for(hwnd).get(target.key)
+            if node is None: raise DesktopError('stale_target')
+            return bool(getattr(node,'IsOffscreen',False)) or self.verification_point(hwnd,target.rect)=='rect'
+    def scroll_target(self,hwnd,target):
+        import uiautomation as auto
+        from cueglide import windows
+        with auto.UIAutomationInitializerInThread():
+            self._ensure_input_window(hwnd)
+            dialog=_descendant_dialog(auto.ControlFromHandle(hwnd))
+            if dialog is not None: raise DesktopError('dialog',title=_dialog_description(dialog,'대화상자'),reason_code='dialog')
+            element=self._elements_for(hwnd).get(target.key)
+            rect=windows.scroll_into_view(target,element=element)
+            fresh=next((item for item in self.snapshot(hwnd) if item.key==target.key),None)
+            if fresh is None or getattr(fresh,'offscreen',False) or fresh.label!=target.label or fresh.role!=target.role or tuple(fresh.rect)!=tuple(rect): raise DesktopError('stale_target')
+            return fresh
     def select_option(self,hwnd,target,option):
         from cueglide import windows
         if getattr(self,'cancel_event',None) is not None and self.cancel_event.is_set(): raise RuntimeError()
@@ -699,9 +841,15 @@ class Desktop:
         if not isinstance(result,dict) or _window_text(result.get('selected',''))!=_window_text(option): raise DesktopError('input_unverified')
         return result
     def click(self, hwnd, target):
-        self.ensure_input_ready(hwnd)
+        try: self.ensure_input_ready(hwnd,allow_unbound=True)
+        except DesktopError as exc:
+            exc.values.setdefault('reason_code','dialog' if exc.code=='dialog' else 'focused_element_mismatch')
+            raise
         from cueglide import windows
-        return windows.click(hwnd,target)
+        try: return windows.click(hwnd,target)
+        except RuntimeError as exc:
+            reason='foreground_mismatch' if not self._foreground_belongs(hwnd) else self.verification_point(hwnd,target.rect) or 'click_surface_or_identity'
+            raise DesktopError('surface',reason_code=reason) from exc
     def click_vision(self, hwnd, target):
         import ctypes as c
         from cueglide import windows
@@ -766,7 +914,7 @@ class Desktop:
         return windows.move(hwnd,target,deadline=time.monotonic()+2)
     def _checked_focus(self,auto,hwnd,target=None,expected=None,allow_unbound=False):
         from cueglide import windows
-        if not self._foreground_belongs(hwnd): raise DesktopError('focus_target')
+        if not self._foreground_belongs(hwnd): raise DesktopError('focus_target',reason_code='foreground_mismatch')
         node=auto.GetFocusedControl()
         try:
             identity=check_focus_tree(node,hwnd,windows.user.GetForegroundWindow(),lambda handle:windows.user.GetAncestor(handle,2),windows._title)
@@ -774,14 +922,14 @@ class Desktop:
             if exc.code=='dialog' and exc.values.get('title') in (windows._title(hwnd),windows._title(windows.user.GetForegroundWindow())):
                 exc.values['title']=self._dialog_title(windows.user.GetForegroundWindow(),hwnd)
             raise
-        if node.IsPassword or (not identity and not (allow_unbound and windows.user.GetForegroundWindow()==hwnd)): raise DesktopError('focus_target')
+        if (node.IsPassword and not allow_unbound) or (not identity and not (allow_unbound and windows.user.GetForegroundWindow()==hwnd)): raise DesktopError('focus_target',reason_code='focused_element_mismatch')
         if expected is not None:
             current=node; matched=False
             for _ in range(12):
                 if current is None: break
                 if tuple(current.GetRuntimeId() or ())==expected: matched=True; break
                 current=current.GetParentControl()
-            if not matched: raise DesktopError('focus_target')
+            if not matched: raise DesktopError('focus_target',reason_code='focused_element_mismatch')
         elif target is not None:
             current=node; matched=False; window=windows._window(hwnd)
             for _ in range(12):
@@ -789,7 +937,7 @@ class Desktop:
                 candidate=windows._target(current,window,page=True)
                 if candidate is not None and candidate.key==target.key: matched=True; break
                 current=current.GetParentControl()
-            if not matched: raise DesktopError('focus_target')
+            if not matched: raise DesktopError('focus_target',reason_code='focused_element_mismatch')
         windows._check_keys()
         return node,identity
     def reset_input_guard(self):
@@ -1152,6 +1300,7 @@ class Tools:
     def preflight(self,name,args,context):
         """Validate known prerequisites without focusing, clicking, or typing."""
         try:
+            if context.get('ambiguous') and name in ('click','type_text','select_option'): raise DesktopError('ambiguous')
             if name not in PARAMS or not isinstance(args,dict) or set(args)-set(PARAMS[name]) or any(not isinstance(v,str) and not (name=='wait_for' and k=='timeout_s' and type(v) in (int,float)) for k,v in args.items()): raise ValueError()
             if name=='focus_window' or args.get('window'):
                 self._resolve_window(args.get('query','') if name=='focus_window' else args['window'],context)
@@ -1182,6 +1331,17 @@ class Tools:
     def target_source(self,args,context):
         key=args.get('target_id') or context.get('target_id')
         return 'region' if key in self.region_targets else 'vision' if key in self.vision_targets else 'uia'
+    def public_target(self,args,context):
+        from cueglide.dokkaebi import is_address_label
+        key=args.get('target_id') or context.get('target_id'); target=self.targets.get(key)
+        if target is None: return None
+        label=self.mask_args('find',{'query':target.label},context)['query']
+        hwnd=(context.get('window') or {}).get('hwnd'); automation_id=getattr(target,'automation_id',None)
+        if automation_id is None and hasattr(self.desktop,'automation_id_for'):
+            try: automation_id=self.desktop.automation_id_for(hwnd,key)
+            except Exception: pass
+        if isinstance(automation_id,str): automation_id=self.mask_args('find',{'query':automation_id},context)['query']
+        return {'id':key,'label':label,'role':target.role,'rect':list(target.rect),'hwnd':hwnd,'source':self.target_source(args,context),'automation_id':automation_id,'is_address':is_address_label(target.label)}
     def _window_error_data(self,exc):
         rows=exc.values.get('window_candidates',[])
         return {'candidates':[w['title'] for w in rows],'window_candidates':rows,'foreground_candidate':exc.values.get('foreground_candidate'),'suggested':exc.values.get('suggested'),'next_action':'Retry once with an exact candidate title only when it matches the requested task; otherwise ask the user. Do not silently switch windows.'}
@@ -1235,11 +1395,20 @@ class Tools:
         if self.cancel_event is not None and self.cancel_event.is_set(): raise RuntimeError()
     def begin_verification(self,emit=None):
         self.verify_emit=emit; self._observed={}; self._touched={}; self.verification_ms=[]; self._legacy_states={}; self._legacy_written={}; self._unverified_mutations=0
-    def _verify_event(self,phase,changed,started):
+    def _verify_event(self,phase,changed,started,reason_code=None,exception_code=None):
         elapsed=max(0,int((time.monotonic()-started)*1000)); self.verification_ms.append(elapsed)
-        labels=[self.mask_args('find',{'query':str(label)}, {})['query'][:100] for label in changed]
-        if self.verify_emit: self.verify_emit({'phase':phase,'ok':not changed,'changed':labels,'ms':elapsed,**({'reason':'verification_unavailable'} if 'verification_unavailable' in changed else {})})
+        labels=list(dict.fromkeys(self.mask_args('find',{'query':str(label)}, {})['query'][:100] for label in changed))
+        reason=reason_code or getattr(self,'_verification_reason',None); self._verification_reason=None
+        if reason and reason not in ('missing','name','role','rect','occluded','occluded_by_hud','dialog','foreground','foreground_mismatch','set_foreground_refused','focused_element_mismatch','scroll_failed','focus_failed') and not reason.startswith('exception:'): reason='exception:'+reason
+        if self.verify_emit: self.verify_emit({'phase':phase,'ok':not changed,'changed':labels,'ms':elapsed,**({'reason_code':reason} if reason else {}),**({'exception_code':exception_code} if exception_code else {}),**({'reason':'verification_unavailable'} if 'verification_unavailable' in changed else {})})
         return labels
+    def _preparation_failed(self,exc,stage,started):
+        reason=getattr(exc,'values',{}).get('reason_code') or stage+'_failed'
+        dialog=isinstance(exc,DesktopError) and exc.code=='dialog'
+        if dialog: reason='dialog'
+        title=self.mask_args('find',{'query':getattr(exc,'values',{}).get('title','대화상자')},{})['query'] if dialog else ''
+        self._verify_event('pre',[title or ('스크롤 실패' if stage=='scroll' else '전경 복원 실패')],started,reason_code=reason,exception_code='exception:'+type(exc).__name__)
+        return {'ok':False,'key':'server.error.dialog' if dialog else 'server.error.surface','say':('예상치 못한 대화상자가 있습니다: '+title+'. 직접 닫은 뒤 다시 요청하세요.') if dialog else '대상을 스크롤하지 못했습니다. 다시 찾아주세요.' if stage=='scroll' else '대상 창의 전경과 포커스를 복원하지 못했습니다. 다시 확인해주세요.','reason_code':reason,'exception_code':'exception:'+type(exc).__name__,'verification_failed':True}
     @staticmethod
     def _verification_diff(before,after,keys):
         changed=[]
@@ -1259,8 +1428,8 @@ class Tools:
                 changed.extend(self._legacy_check(hwnd))
             return self._verify_event('final',changed,started)
         for hwnd,keys in self._touched.items():
-            try: changed.extend(self._verification_diff(self._observed[hwnd],self.desktop.verification_snapshot(hwnd),keys))
-            except Exception: changed.append('창 상태 확인 실패')
+            try: changed.extend(self._verification_diff(self._observed[hwnd],_supported(self.desktop.verification_snapshot,hwnd,keys=keys),keys))
+            except Exception as exc: self._verification_reason=type(exc).__name__[:80]; changed.append('창 상태 확인 실패')
         return self._verify_event('final',changed,started)
     def run(self,name,args,context):
         try:
@@ -1278,44 +1447,85 @@ class Tools:
     def _verified_run(self,name,args,context):
         if not hasattr(self,'_observed'): self.begin_verification()
         if not hasattr(self.desktop,'verification_snapshot'): return self._legacy_run(name,args,context)
+        if hasattr(self.desktop,'begin_verification_tool'): self.desktop.begin_verification_tool()
         mutating=name not in READ_TOOLS
         hwnd=(context.get('window') or {}).get('hwnd'); key=args.get('target_id') or context.get('target_id')
         started=time.monotonic(); before=None
         if mutating and hwnd:
+            old=self.targets.get(key)
             try:
-                if name in ('click','type_text','press_keys','select_option'): self._focus_for_input(context['window'],allow_unbound=name=='press_keys' and args.get('keys','').lower() in ('ctrl+l','escape'))
-                before=self.desktop.verification_snapshot(hwnd)
+                needs_scroll=old is not None and key not in self.vision_targets and key not in self.region_targets and name in ('click','type_text','select_option') and getattr(old,'offscreen',False)
+            except PlatformUnavailable: raise
+            except Exception as exc: return self._preparation_failed(exc,'scroll',started)
+            try:
+                if name in ('click','type_text','press_keys','select_option'): self._focus_for_input(context['window'],allow_unbound=needs_scroll or name in ('click','select_option') or name=='press_keys' and args.get('keys','').lower() in ('ctrl+l','escape'))
+            except PlatformUnavailable: raise
+            except Exception as exc: return self._preparation_failed(exc,'focus',started)
+            try:
+                if needs_scroll:
+                    if not hasattr(self.desktop,'scroll_target'): raise DesktopError('stale_target')
+                    fresh=self.desktop.scroll_target(hwnd,old)
+                    if fresh.key!=old.key or fresh.label!=old.label or fresh.role!=old.role or getattr(fresh,'offscreen',False): raise DesktopError('stale_target')
+                    self.targets[key]=fresh
+                    prior=self._observed.get(hwnd,{}).get('controls',{}).get(key)
+                    if prior is not None: prior['rect']=fresh.rect
+            except PlatformUnavailable: raise
+            except Exception as exc: return self._preparation_failed(exc,'scroll',started)
+            try:
+                self.desktop.verification_hud_titles=self.hud_titles
+                before=_supported(self.desktop.verification_snapshot,hwnd,keys=self._touched.get(hwnd,set())|({key} if key else set()))
                 changed=self._verification_diff(self._observed.get(hwnd,before),before,self._touched.get(hwnd,set())|({key} if key else set()))
                 if key and key in self.targets:
                     expected=self.targets[key]; actual=before['controls'].get(key)
-                    if not actual or actual['name']!=expected.label or actual['role']!=expected.role or max(abs(a-b) for a,b in zip(actual['rect'],expected.rect))>=16: changed.append(expected.label)
-                if not before.get('foreground') or before.get('dialogs'): changed.append('전경 창 또는 대화상자')
+                    reason=before.get('reasons',{}).get(key)
+                    if key in self.vision_targets or key in self.region_targets:
+                        reason=self.desktop.verification_point(hwnd,expected.rect) if hasattr(self.desktop,'verification_point') else 'missing'
+                    elif not reason:
+                        if not actual: reason='missing'
+                        elif actual['name']!=expected.label: reason='name'
+                        elif actual['role']!=expected.role: reason='role'
+                        elif max(abs(a-b) for a,b in zip(actual['rect'],expected.rect))>=16: reason='rect'
+                    if not reason and name=='click' and hasattr(self.desktop,'verification_point'): reason=self.desktop.verification_point(hwnd,expected.rect)
+                    if reason: changed.append(expected.label); self._verification_reason=reason
+                if not before.get('foreground'): changed.append('전경 창'); self._verification_reason='foreground'
+                if before.get('dialogs'): changed.extend(before['dialogs']); self._verification_reason='dialog'
             except PlatformUnavailable: raise
-            except Exception: changed=['창 상태 확인 실패']
-            if self._verify_event('pre',changed,started): return {'ok':False,'say':'마지막 확인 이후 변경되었습니다. 대상을 다시 찾아 확인하세요.','key':'server.error.verification_changed','changed':changed,'verification_failed':True}
+            except Exception as exc:
+                self._verification_reason=getattr(exc,'values',{}).get('reason_code') or 'exception:'+type(exc).__name__[:80]; changed=['창 상태 확인 실패']
+                if isinstance(exc,DesktopError) and exc.code=='dialog': before={'dialogs':[exc.values.get('title','대화상자')]}; self._verification_reason='dialog'
+            failure_reason=getattr(self,'_verification_reason',None)
+            if self._verify_event('pre',changed,started,reason_code=failure_reason):
+                dialog_text=self.mask_args('find',{'query':' / '.join((before or {}).get('dialogs',[]))},{})['query']
+                return {'ok':False,'say':('예상치 못한 대화상자가 있습니다: '+dialog_text+'. 직접 닫은 뒤 다시 요청하세요.') if dialog_text else '마지막 확인 이후 변경되었습니다. 대상을 다시 찾아 확인하세요.','key':'server.error.dialog' if dialog_text else 'server.error.verification_changed','values':{'title':dialog_text} if dialog_text else {},'changed':changed,'verification_failed':True,'reason_code':failure_reason}
         elif mutating: self._verify_event('pre',[],started)
-        self.desktop.verify_emit=lambda event:self.verify_emit(dict(event,ms=0)) if self.verify_emit else None
+        self.desktop.verify_emit=lambda event:self.verify_emit(dict(event)) if self.verify_emit else None
         result=self._run(name,args,context)
         if not result.get('ok'): return result
         hwnd=(context.get('window') or {}).get('hwnd'); key=args.get('target_id') or context.get('target_id')
         if hwnd:
             started=time.monotonic()
             try:
-                after=self.desktop.verification_snapshot(hwnd)
+                after=_supported(self.desktop.verification_snapshot,hwnd,keys=(self._touched.get(hwnd,set())|({key} if key else set())) if mutating else None)
                 changed=self._verification_diff(self._observed.get(hwnd,after),after,self._touched.get(hwnd,set())-({key} if mutating and key else set()))
                 if mutating:
                     changed=self._verification_diff(self._observed.get(hwnd,after),after,self._touched.get(hwnd,set())-({key} if key else set()))
                     # Navigation/title changes are expected results; modal appearance is still reported.
                     changed=[label for label in changed if label not in ('창 제목','주소')]
+                    if after.get('dialogs'): changed.extend(after['dialogs']); self._verification_reason='dialog'
                     old_control=(before or {}).get('controls',{}).get(key,{})
                     new_control=after['controls'].get(key,{})
                     if name=='click' and old_control.get('toggle') is not None and new_control.get('toggle')==old_control['toggle']: changed.append(old_control['name'])
                     if key in after['controls']: self._touched.setdefault(hwnd,set()).add(key)
                 if not mutating or not changed: self._observed[hwnd]=after
             except PlatformUnavailable: raise
-            except Exception: changed=['작업 후 상태 확인 실패']
+            except Exception as exc: self._verification_reason=type(exc).__name__[:80]; changed=['작업 후 상태 확인 실패']
             self._verify_event('post' if mutating else 'checkpoint',changed,started)
-            if changed and mutating: return dict(result,ok=False,say='작업 중 상태가 변경되었습니다. 대상을 다시 확인하세요.',verification_failed=True,changed=changed)
+            if changed and mutating:
+                dialog_text=self.mask_args('find',{'query':' / '.join(after.get('dialogs',[]))},{})['query'] if 'after' in locals() else ''
+                if dialog_text and name=='click':
+                    self._observed[hwnd]=after
+                    return dict(result,ok=True,say='클릭했습니다. 대화상자가 나타났습니다: '+dialog_text+'. 직접 닫은 뒤 다시 요청하세요.',reason_code='dialog_appeared',dialog_appeared=True,values={'title':dialog_text},changed=changed)
+                return dict(result,ok=False,say=('예상치 못한 대화상자가 있습니다: '+dialog_text+'. 직접 닫은 뒤 다시 요청하세요.') if dialog_text else '작업 중 상태가 변경되었습니다. 대상을 다시 확인하세요.',key='server.error.dialog' if dialog_text else 'server.error.verification_changed',values={'title':dialog_text} if dialog_text else {},reason_code='dialog' if dialog_text else 'state_changed',verification_failed=True,changed=changed)
         return result
     def _legacy_check(self,hwnd):
         changed=[]
@@ -1327,7 +1537,7 @@ class Tools:
                 target=self.targets.get(key)
                 if hasattr(self.desktop,'typed_value_matches') and not self.desktop.typed_value_matches(hwnd,target): changed.append(getattr(target,'label','입력 필드'))
         except PlatformUnavailable: raise
-        except Exception: changed.append('창 또는 대화상자')
+        except Exception as exc: self._verification_reason=type(exc).__name__[:80]; changed.append('창 또는 대화상자')
         return changed
     def _legacy_run(self,name,args,context):
         mutating=name not in READ_TOOLS; hwnd=(context.get('window') or {}).get('hwnd'); started=time.monotonic()
@@ -1352,12 +1562,13 @@ class Tools:
                     self._legacy_states[hwnd]=copy.deepcopy(self.desktop.document_state(hwnd))
                 else: self._legacy_states[hwnd]=None
             except PlatformUnavailable: raise
-            except Exception: changed.append('창 또는 대화상자')
+            except Exception as exc: self._verification_reason=type(exc).__name__[:80]; changed.append('창 또는 대화상자')
         self._verify_event('post' if mutating else 'checkpoint',changed,started)
         if changed and capable and mutating: return dict(result,ok=False,verification_failed=True,say='작업 후 상태가 변경되었습니다. 대상을 다시 확인하세요.')
         return result
     def _run(self, name, args, context):
         try:
+            if context.get('ambiguous') and name in ('click','type_text','select_option'): raise DesktopError('ambiguous')
             if name not in PARAMS or not isinstance(args,dict) or set(args)-set(PARAMS[name]): raise ValueError()
             if any(not isinstance(v,str) and not (name=='wait_for' and k=='timeout_s' and type(v) in (int,float)) for k,v in args.items()): raise ValueError()
             if not self.policy_allows(name,args,context):
@@ -1382,7 +1593,9 @@ class Tools:
                 context['window']=data=d.open_app(args['name']); context['target']=None; context['target_id']=None; self.targets.clear()
             elif name=='focus_window':
                 selected=self._resolve_window(args['query'],context)
-                d.focus_window(selected); context['window']=data=selected; context['target']=None; context['target_id']=None; self.targets.clear()
+                d.focus_window(selected)
+                if (context.get('window') or {}).get('hwnd')!=selected['hwnd']: context['target']=None; context['target_id']=None; self.targets.clear()
+                context['window']=data=selected
             elif name=='navigate':
                 url,host,_=navigation_url(args['url'])
                 window=self._resolve_window(args['window'],context) if args.get('window') else context.get('window')
@@ -1396,7 +1609,8 @@ class Tools:
                 window=context.get('window')
                 if args.get('window'):
                     selected=self._resolve_window(args['window'],context)
-                    window=context['window']=selected; self.targets.clear(); context['target']=None; context['target_id']=None
+                    if (context.get('window') or {}).get('hwnd')!=selected['hwnd']: self.targets.clear(); context['target']=None; context['target_id']=None
+                    window=context['window']=selected
                 if not window: raise ValueError()
                 if self._is_hud(window): raise ValueError()
                 hwnd=window['hwnd']
@@ -1406,7 +1620,7 @@ class Tools:
                     data=d.select_option(hwnd,target,args['option'])
                     if not isinstance(data,dict) or _window_text(data.get('selected',''))!=_window_text(args['option']): raise DesktopError('input_unverified')
                     return {'ok':True,'say':say,'data':data}
-                if name in ('click','type_text','press_keys'): self._focus_for_input(window,allow_unbound=name=='press_keys' and args['keys'].lower() in ('ctrl+l','escape'))
+                if name in ('click','type_text','press_keys'): self._focus_for_input(window,allow_unbound=name=='click' or name=='press_keys' and args['keys'].lower() in ('ctrl+l','escape'))
                 if name=='look':
                     if self.vision is None or self.model is None: raise RuntimeError()
                     self._ensure_vision()
@@ -1436,16 +1650,21 @@ class Tools:
                             else: time.sleep(pause)
                         self.vision_targets={}
                     else: found,self.vision_targets=self._find_hybrid(args['query'],hwnd,context)
-                    self.targets={t.key:t for t in found}
-                    self._uia_states={}
+                    if found: self.targets={t.key:t for t in found}; self._uia_states={}
                     if found and hasattr(d,'document_state'):
                         state=d.document_state(hwnd)
                         self._uia_states={t.key:(hwnd,state) for t in found if t.key not in self.vision_targets}
-                    data=[{'id':t.key,'name':t.label,'role':t.role,'rect':t.rect,'source':'vision' if t.key in self.vision_targets else 'uia'} for t in found]
+                    sections=d.sections_for(hwnd,found) if len(found)>1 and hasattr(d,'sections_for') else {}
+                    data=[{'id':t.key,'name':t.label,'role':t.role,'rect':t.rect,'source':'vision' if t.key in self.vision_targets else 'uia','sections':list(dict.fromkeys([*getattr(t,'aliases',()),*sections.get(t.key,[])]))} for t in found]
                     for item in data:
                         if item['role']=='ComboBox': item['hint']='use select_option(target_id='+repr(item['id'])+', option=desired value)'
-                    context['target_id']=found[0].key if found else None
-                    context['target']={'name':found[0].label,'role':found[0].role,'source':'vision' if found[0].key in self.vision_targets else 'uia'} if found else None
+                    if found:
+                        context.pop('_selection',None); context['ambiguous']=False
+                        context['target_id']=found[0].key
+                        context['target']={'name':found[0].label,'role':found[0].role,'source':'vision' if found[0].key in self.vision_targets else 'uia'}
+                    if len(found)>1:
+                        context['candidates']=data; context['ambiguous']=True
+                        return {'ok':True,'say':'여러 대상이 있습니다: '+' / '.join(item['name']+' ('+', '.join(item['sections'])+')' for item in data)+'. 어느 쪽인지 알려주세요.','data':data,'ambiguous':True}
                     if found and self.overlay: self.overlay.show(found[0].rect,'도깨비 · '+found[0].label,'find')
                     if not found:
                         import difflib
@@ -1545,6 +1764,7 @@ class Tools:
             elif isinstance(exc,RuntimeError): key='server.error.surface'
             else: key='server.error.unexpected'
             result={'ok':False,'say':msg(key,self.lang,**getattr(exc,'values',{})),'key':key,'data':None}
+            result['reason_code']=getattr(exc,'values',{}).get('reason_code') or ('foreground_mismatch' if isinstance(exc,DesktopError) and exc.code=='foreground' else 'focused_element_mismatch' if isinstance(exc,DesktopError) and exc.code=='focus_target' else 'surface_verification_failed' if isinstance(exc,RuntimeError) else type(exc).__name__)
             if isinstance(exc,DesktopError) and exc.code in ('window_query','window_query_mismatch'): result.update(self._window_error_data(exc)); result['say']+=' '+exc.values.get('candidates','')
             if isinstance(exc,DesktopError) and exc.code=='focus_target':
                 result['say']+=' '+msg('server.error.find_first',self.lang)

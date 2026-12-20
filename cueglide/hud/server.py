@@ -760,6 +760,18 @@ class HUDServer(ThreadingHTTPServer):
 
     def state(self):
         result = dict(self.agent.state())
+        result['hud_hwnds'] = []
+        if self.window_pids:
+            try:
+                manager = self.window_manager
+                if manager is None:
+                    from .platform.window import get_window_manager
+                    manager = get_window_manager()
+                pids = set(self.window_pids)
+                result['hud_hwnds'] = sorted({hwnd for hwnd in manager.find_windows('도깨비 · DOKKAEBI', pids)
+                    if type(hwnd) is int and hwnd > 0 and manager.window_pid(hwnd) in pids})
+            except Exception:
+                result['hud_hwnds'] = None
         try:
             settings = self.settings()
         except (ValueError, OSError):
