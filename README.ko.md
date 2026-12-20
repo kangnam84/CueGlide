@@ -1,91 +1,127 @@
-# 도깨비 DOKKAEBI · Windows 화면 도우미
+[English](README.md) · [한국어](README.ko.md) · [日本語](README.ja.md) · [简体中文](README.zh.md)
 
-[English](README.md) · [한국어 평가](docs/korean-results.md) · [입력 방식 비교](docs/comparison.md) · [출처와 배포 조건](docs/licensing.md)
-
-“모양이 어디에 있나요?”라고 입력하면 선택한 창에서 해당 항목을 민트색으로 표시합니다. 안내 중에는 실제 포인터가 움직이지 않습니다. 원하면 위치를 확인하고 한 번의 클릭만 맡길 수 있습니다.
-
-## OpenUltron으로 시작
-
-Windows 10/11에서 신뢰하는 OpenUltron 설치 폴더가 필요합니다. 그 폴더의 .venv에 ultron.server.ultron_brain, Tk, uiautomation이 설치되어 있어야 합니다. 도깨비 소스 폴더에서 **Dokkaebi.cmd**를 실행하고 OpenUltron 폴더 경로를 입력하세요. PowerShell에서는 다음과 같이 실행할 수 있습니다.
-
-```powershell
-.\Dokkaebi.cmd "D:\Apps\OpenUltron"
-```
-
-제목 표시줄에 **도깨비 · OpenUltron**이 나타납니다. 기존 서버를 켜거나 설치 파일을 바꿀 필요가 없습니다. OpenUltron이 없으면 **Start.cmd**로 독립 패널을 체험하세요. 독립 모드는 Tk가 포함된 Python 3.11~3.13으로 전용 가상환경을 만들고 최초 실행 때 PyPI에서 UI 자동화 의존성을 설치합니다.
-
-왼쪽에서 **대화**와 **작업과 대화**를 전환합니다. 전환하면 이전 승인은 사라집니다. **1회 클릭**은 실행 준비 후 15초 동안만 오른쪽에 나타납니다.
-
-## 첫 화면에서 시작하기
-
-- **Enter**로 질문을 보내고 **Shift+Enter**로 줄을 바꿉니다. 한글을 조합 중일 때는 먼저 조합을 확정하세요. 입력창 아래에 표시된 서버로 질문과 현재 대화의 최근 메시지 최대 8개가 별도 팝업 없이 전송됩니다. 서버나 모델 설정이 바뀌면 전송을 차단합니다. 전송 후에도 다음 질문을 작성할 수 있습니다. 중지는 이미 전송한 내용을 회수하지 않습니다.
-- **새 대화**로 문맥을 분리하고 **최근 대화**에서 전환합니다. 대화 목록은 앱을 종료할 때 사라집니다. 입력 중인 초안은 전환 전에 보내거나 따로 저장하세요.
-- **크롬 열어줘** 또는 **엣지 실행해줘**를 Enter로 보내면 도깨비가 로컬에서 요청을 구분합니다. 15초 안에 별도 승인 버튼을 마우스로 누르면 기존 창을 먼저 찾아 앞으로 가져옵니다. 없으면 표준 Program Files 경로에서 시작합니다. 실제 전경 창의 실행 파일을 확인한 경우에만 성공을 표시합니다. URL이나 추가 인자를 실행하지 않습니다.
-- **마우스 안내**를 눌러 대상 창과 위치 찾기 도구를 엽니다. Enter는 대화 전송용입니다. 화면을 검색할 때는 **위치 찾기**를 누르세요.
-- **음성 입력**은 로컬 모델을 설정한 경우 6초간 녹음한 뒤 한국어를 입력란에만 적습니다. Esc는 취소입니다. 녹음은 파일에 저장하지 않습니다. 선택 의존성은 pip install '.[voice]'로 설치하고 DOKKAEBI_VOICE_MODEL에 한국어 지원 faster-whisper 모델 디렉터리를 지정하세요. DOKKAEBI_VOICE_DEVICE는 선택 입력 장치 번호입니다. 설정하지 않으면 기본 녹음 장치를 사용합니다.
-- 로컬 모델이 없을 때 **음성 입력**은 동의 후 Windows 받아쓰기(Win+H)를 요청합니다. 마이크와 한국어 입력 언어, 온라인 음성 인식 설정이 필요할 수 있으며 Microsoft로 음성이 전송될 수 있습니다. Windows에서 받아쓰기를 종료하고 내용을 검토한 뒤 전송하세요. 음성만으로 클릭을 승인하지 않습니다.
-- **위치 찾기**는 테두리만 표시합니다. **마우스 이동**을 직접 누르면 선택한 항목으로 실제 포인터를 이동하고 클릭 없이 끝납니다. 마우스를 올리면 메뉴가 열릴 수 있습니다. 클릭하려면 다시 찾아 별도 승인하세요.
-
-## 1분 실습
-
-1. **연습 시작**을 누르세요. 두 창이 겹친다면 옆으로 옮긴 뒤 **위치 찾기**를 누르세요. ‘Appearance / 모양’에 민트색 테두리가 생깁니다.
-2. **실행 준비**로 보라색 테두리를 확인하고 패널에서 Esc를 누르세요. 체크 상태는 그대로입니다.
-3. 취소하면 기존 후보도 사라집니다. **찾기 → 실행 준비**를 누르고 15초 안에 마우스로 **1회 클릭**을 누르세요. 실제 포인터가 이동하며 체크가 바뀝니다. 결과 문구에서 도깨비가 관측한 변화를 확인하세요.
-
-## 작업과 대화
-
-**연습 시작 → 작업과 대화 → 예시 → 계획 확인** 순서로 누르세요. 예시 문장은 ‘모양 켜고 알림 켜 줘’입니다.
-
-1. 두 단계가 표시됩니다. 실행 준비 후 **이 단계 1회 클릭**을 누르세요. 위치를 보기만 하려면 승인하지 마세요.
-2. 체크 변경을 확인하면 다음 항목을 찾습니다. 이미 켜진 항목은 클릭을 생략합니다. 새 단계에는 새 승인이 필요합니다.
-3. 마지막 체크까지 확인하면 완료됩니다. 계획을 다시 확인해도 두 체크가 꺼지지 않습니다.
-
-창 하나에서 최대 여섯 단계까지 처리합니다. ‘설정 열고 모양 눌러 줘’처럼 순서를 입력하거나 `설정 → 모양 => 테마 목록`처럼 클릭 뒤 새로 보여야 하는 항목을 적으세요. 확인할 문구는 접근성 트리에 이름이 노출되어야 합니다. 같은 이름이 이미 보이면 새 결과로 인정하지 않습니다. 사이트 안의 거래가 성공했는지까지 보증하지 않습니다.
-
-- **대상 없음** — 창을 확인하고 화면 재확인을 누르세요. ‘남은 단계 수정’은 완료한 단계를 제외한 요청을 편집할 수 있게 합니다.
-- **결과 미확인** — 새 클릭을 보내지 않고 결과만 다시 읽습니다. 화면 재확인으로 늦게 나타난 결과를 확인하세요. 확인할 수 없다면 직접 상태를 확인하고 취소하세요. 이미 실행한 작업은 되돌리지 않습니다.
-- **대화** — [모델 설정](README.md#ask-a-local-model) 후 실행 시 설정한 서버로 Enter를 눌러 바로 전송합니다. 현재 질문과 이전 대화 최대 8개 메시지만 보냅니다. 대화 응답에 실행 권한은 없습니다.
-- **AI 계획 초안** — 모델의 단계와 원래 요청의 대상·순서·목표를 비교합니다. 일치한 초안도 입력란에만 들어갑니다. 대상을 자동으로 추측하지 않습니다.
-- **입력 저장** — 현재 입력만 Windows 사용자 계정의 DPAPI로 보호해 `%LOCALAPPDATA%\Dokkaebi\memory.dpapi`에 저장합니다. 저장한 메모는 직접 불러올 때만 입력란에 표시됩니다. 대화 지우기와 저장한 메모 삭제는 별개입니다. 민감한 내용은 저장하지 마세요.
+# 도깨비 · DOKKAEBI
 
 
-## 이미 사용 중인 창에서
+### 말하면 실행으로. 제어권은 당신에게.
 
-**마우스 안내 → 창 목록 새로고침**을 누르고 화면에 보이는 창을 선택하세요. 아래 예시는 해당 컨트롤이 Windows 접근성 트리에 있을 때 동작합니다.
+[![Build installers](https://github.com/kangnam84/CueGlide/actions/workflows/release.yml/badge.svg)](https://github.com/kangnam84/CueGlide/actions/workflows/release.yml) [![Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE) ![Windows 10/11](https://img.shields.io/badge/platform-Windows_10%2F11-0078D4) ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB) ![Local first](https://img.shields.io/badge/local--first-38D6FF)
 
-| 입력 | 동작 |
-| --- | --- |
-| 주소창 좀 짚어 줘 | Chrome 또는 Edge 도구 모음의 주소 입력란을 표시합니다. |
-| 인쇄 말고 저장 버튼 | 두 항목이 모두 확인되면 저장만 안내합니다. |
-| 보내지 마 / 취소 / 네 | 승인을 만들지 않고 멈춥니다. |
-| 빈칸으로 찾기 | 후보를 최대 200개까지 보여 줍니다. 하나를 선택해 위치를 확인하세요. |
+![Dokkaebi HUD demo](docs/assets/hud-hero.png)
 
-전체 이름과 일부 별칭을 지원합니다. 한 곳 안내는 한 번에 한 항목만 처리합니다. 사용자가 입력을 바꾸거나 창 선택을 바꾸면 기존 승인이 사라집니다. 포커스·위치·상태가 맞지 않으면 실행을 중단합니다. 클릭 뒤 창 제목 변화는 업무 완료를 뜻하지 않습니다. 결과를 확인할 수 없을 때는 직접 화면을 확인하세요. 결제·삭제·전송 등 민감한 동작에는 사용하지 마세요.
+> 파란 HUD에서 만나는 한국어 Windows 도우미. HUD 2.0은 통합 프리뷰입니다. 이미지는 합성 승인·활동·텔레메트리 데모이며 실측 성능이나 실제 데스크톱 실행 증거가 아닙니다.
 
-## 본체 연결 범위와 개인정보
+## 왜 도깨비인가
 
-전용 런처는 별도 프로세스에서 실제 OpenUltron의 `reply → reply_stream → reply_events`를 사용합니다. 시작할 때 빈 입력과 합성 요청으로 두 응답 경로를 확인합니다. 이 프로세스에서만 안내·단계별 화면 확인·대화 요청을 처리하도록 응답 이벤트 처리기를 교체합니다. 창 선택과 승인, 결과 표시는 기존 CueGlide 패널이 맡습니다. 원래 HUD, 다른 프로세스의 Pilot, OpenUltron 음성 엔진과 무승인 연속 실행은 연결하지 않습니다. 설치한 OpenUltron 버전에 따라 호환되지 않을 수 있습니다.
+- **대화와 맥락:** UIA·화면 비전으로 Windows 대상을 찾고 이어서 요청합니다.
+- **승인 등급:** Ask/Auto, 좁은 범위의 기억된 승인과 적격 행동의 빈도 기반 자동 허용. 민감한 행동은 승인 경계를 유지합니다.
+- **긴 작업:** 기본 무제한 단계, 명시적 중단 사유, 관리자 상한과 무진행 방지.
+- **자동 세션 회전:** 맥락 임계치에서 요약·인계하고 기록을 복원합니다. 복원 기록은 승인을 부여하지 않습니다.
+- **미니 모드:** 승인·오류·인계 시 자동 확장합니다.
+- **엔드포인트·ACP 등록:** 고정 배포 호스트 없이 연결합니다. ACP는 현재 텍스트 응답만 지원하며 도구 실행을 위임하지 않습니다.
+- **계정 풀:** 구독 계정과 선택 전략을 관리합니다. 공급자 인증·약관은 별도 적용됩니다.
+- **입력 중 연속 검증:** 타이핑 중 화면 상태와 행동 후 결과를 확인합니다.
+- **멀티 도깨비 Council:** 검토·실행·조정 역할의 선택적 심사. 같은 모델을 공유할 수 있어 독립 안전 보장은 아닙니다.
+- **4개 UI 언어:** 한국어·영어·일본어·중국어 간체. 음성 지원은 브라우저에 따라 다릅니다.
 
-**위치 찾기**는 로컬 규칙을 사용합니다. [모델 설정](README.md#ask-a-local-model) 후 **모델로 찾기**를 선택하고 전송에 동의하면 필요한 경우 질문과 컨트롤 이름·종류 최대 100개를 지정 서버에 보냅니다. 이름에도 민감한 정보가 있을 수 있습니다. 화면 캡처, 비밀번호 필드, 입력값은 전송 대상에 넣지 않습니다. 모델은 후보만 추천합니다.
 
-## 재현
+## 세 장면으로 보는 대화
 
-[독립 한국어 평가와 회귀 검증](docs/challenge.md) · [팀 작업 규칙](AGENTS.md)
+“크롬 열어줘” → 승인 카드 확인 → “거기서 주소창 찾아줘” → “거기 눌러”. 의도한 흐름을 합성 데모 이벤트로 보여줍니다.
 
-안내 응답은 도깨비가 생성합니다. OpenUltron의 기본 대화 모델은 호출하지 않습니다. 선택형 모델은 CUEGLIDE_BASE_URL로 연결됩니다. 이미 전송된 요청은 취소로 회수할 수 없습니다. 호스트별 기록 정책을 확인한 후 신뢰하는 설치에서만 사용하세요.
+1. **HUD**
+
+![HUD demo](docs/assets/hud-hero.png)
+
+2. **Ask**
+
+![Approval demo](docs/assets/hud-approval.png)
+
+3. **Context / activity / telemetry**
+
+![Activity demo](docs/assets/hud-telemetry.png)
+
+## 빠른 시작
+
+Windows 10/11, Edge, Python 3.11+의 소스 체크아웃에서 자신의 환경에 설치하세요. 선택적 Dokkaebi.cmd는 기존 OpenUltron 환경을 재사용합니다.
 
 ```powershell
-.\.venv\Scripts\python.exe -X utf8 -m benchmark.harness
-.\.venv\Scripts\python.exe -X utf8 -m benchmark.harness --model
-& "D:\Apps\OpenUltron\.venv\Scripts\python.exe" -X utf8 -m benchmark.harness --ultron --live --browsers
+python -m pip install -e .
+python -m cueglide.hud
 ```
 
-두 번째 명령에는 모델 설정이 필요합니다. 모델이 설정된 OpenUltron 가상환경에서는 python -X utf8 -m benchmark.journey로 합성 대화와 두 단계 초안도 시험합니다. 마지막 명령은 **실제 마우스를 사용**합니다. 잠금 해제된 유휴 PC에서 한 번에 한 프로세스만 실행하세요. 네이티브 연습 창과 임시 프로필의 Chrome·Edge 로컬 페이지만 클릭합니다. 결과는 로컬 .lab/receipts 폴더에 기록됩니다.
+```powershell
+.\Dokkaebi.cmd "C:\path\to\OpenUltron"
+```
 
-## 실제 입력 통합 시험
+[Guide →](docs/guide/ko.md)
 
-신뢰할 수 있는 OpenUltron 가상환경에서 모델과 가상 오디오 케이블을 설정하고 유휴 상태의 잠금 해제된 Windows에서 한 번에 한 시험만 실행합니다. 실제 키보드 및 마우스 이벤트를 전송합니다. 시험 중 PC를 사용하지 마세요.
+## 모델
 
-- python -X utf8 -m benchmark.interaction 은 전용 도깨비 시험 창에 합성 한국어를 넣고 Shift+Enter, Enter, 모델 답변, 다음 초안 보존, Chrome 격리 프로필 실행 및 전경 확인을 검사합니다.
-- --voice 옵션은 Microsoft Heami, VB-Audio 가상 케이블, 로컬 한국어 모델이 필요합니다. DOKKAEBI_VOICE_DEVICE에 가상 CABLE Output 번호를 명시하세요. 가상 장치가 확인되지 않으면 실행을 중단합니다. 실제 마이크나 사용자 발음은 평가하지 않습니다.
-- 팀 완료 판정은 같은 커밋의 --voice 시험 성공 기록도 요구합니다. 일반 오프라인 테스트만으로 실기 성공을 판정하지 않습니다.
+설정에서 로컬 vLLM 등 OpenAI 호환 엔드포인트 또는 로컬 ACP 명령을 등록하세요. 관리자 호스트 정책을 적용할 수 있습니다. 모델·비전 가용성은 공급자에 따라 다릅니다. [모델 통합](docs/models.md).
+
+## 아키텍처
+
+```mermaid
+flowchart LR
+    HUD[HUD / Edge] <--> Server[Loopback server]
+    Server <--> Agent[Agent / approval / policy]
+    Agent <--> Tools[Tools]
+    Agent <--> Vision[Vision grounding]
+    Tools <--> Overlay[Highlight overlay]
+    Tools <--> UIA[Windows UIA]
+    Vision <--> Screen[Windows screen capture]
+```
+
+## 보안·개인정보
+
+로컬 우선이 완전 오프라인을 뜻하지 않습니다. 원격 모델에 대화·화면 데이터가 전송될 수 있습니다. 클라우드 비전은 기본 꺼짐입니다. Edge 음성은 동의 후 Microsoft에 오디오를 보낼 수 있습니다. 루프백 HTTP 서버는 토큰과 Origin을 검사합니다. 토큰을 공유하지 마세요. 승인은 모든 의미적 오류를 막는 보장이 아닙니다. 취소는 늦은 결과를 폐기하지만 공급자 연산·과금 중단을 보장하지 않습니다.
+
+## 엔터프라이즈 정책
+
+예시: `%PROGRAMDATA%/Dokkaebi/policy.json`. 관리자 필드가 우선합니다. 빈 허용 목록은 모두 차단합니다. 예시 모델 호스트를 승인된 엔드포인트로 교체하세요.
+
+```json
+{
+  "allowed_apps": ["chrome", "notepad"],
+  "force_ask": true,
+  "allow_auto": false,
+  "voice": false,
+  "cloud_vision": false,
+  "allowed_model_hosts": ["models.example.com"],
+  "audit": true,
+  "max_tool_steps": 6
+}
+```
+
+## 로드맵
+
+선택적 [Council](docs/multi-dokkaebi.md)에 검토 역할이 구현되어 있습니다. 실제 앱 검증 확대와 독립 모델 구성 검증은 계속됩니다.
+
+## 레거시 패널
+
+기존 Tk 패널은 `python -m cueglide.hud --legacy`로 실행합니다.
+
+## 기여·라이선스
+
+재현 가능한 보고와 가짜 desktop/model 테스트를 환영합니다. 비밀정보·`.lab`·`*.local.*`는 공개 산출물에서 제외하세요. [Apache-2.0](LICENSE) · [NOTICE](NOTICE). OpenUltron은 별도 설치 호스트이며 소스·가중치·그래픽 자산은 포함하지 않습니다. [출처와 독립 구현 범위](docs/licensing.md).
+
+## 벤치마크
+
+합성 held-out 비전: **40/40 적중, p50 323 ms**(323.3445 ms), 고정 생산 스키마. 통제된 브라우저 페이지 결과이며 모든 앱 정확도가 아닙니다. [방법·한계](docs/vision-perf.md). 팀 통합 실행의 **1,231개 테스트 통과**는 과거 보고값이며 이 문서 작업의 재실행 결과나 CI 보장이 아닙니다.
+
+```powershell
+python -m pytest tests -q -p no:asyncio
+# Configured vision endpoint + benchmark Playwright/Pillow environment
+python -c "from benchmark.vision_bench import heldout_bench; heldout_bench()"
+```
+
+## 실행 모드 비교
+
+| Mode | Approval | Constraints |
+|---|---|---|
+| Ask | Per action / scoped remembered rules | Policy + sensitive-action gates |
+| Auto | Eligible actions proceed | Policy + sensitive-action gates |
+| Council (optional) | Adds role review | Cannot remove required approval |
+
+[Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)

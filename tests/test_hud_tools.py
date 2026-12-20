@@ -1,0 +1,943 @@
+from cueglide.hud.tools import Tools
+from cueglide.core import Target
+
+class FakeDesktop:
+    def __init__(self): self.calls=[]; self.label='주소창'
+    def document_state(self,hwnd): return {'hwnd':hwnd,'title':'Stable fake document'}
+    def list_windows(self): return [{'hwnd':1,'title':'Chrome','app':'chrome'}]
+    def open_app(self,name): self.calls.append(('open',name)); return {'hwnd':1,'title':name,'app':name}
+    def snapshot(self,hwnd): self.calls.append(('snapshot',hwnd)); return [Target('a',self.label,'Button',(0,0,10,10))]
+    def click(self,hwnd,target): self.calls.append(('click',target.key)); return '클릭했습니다. 결과를 확인하세요.'
+    def type_text(self,hwnd,text,target=None): self.calls.append(('type',text))
+    def press_keys(self,hwnd,keys): self.calls.append(('keys',keys))
+
+class Overlay:
+    def __init__(self): self.rect=None
+    def show(self,rect,label="",tone="find"): self.rect=rect; self.label=label
+    def hide(self): self.rect=None
+    def flush(self,timeout=2.0): return True
+
+class VerifiedDesktop(FakeDesktop):
+    def __init__(self):
+        super().__init__(); self.value=''; self.dialogs=[]; self.snapshots=0
+    def snapshot(self,hwnd): return [Target('a','이름','Edit',(0,0,10,10))]
+    def verification_snapshot(self,hwnd):
+        self.snapshots+=1
+        return {'title':'Chrome','url':'https://example.invalid','foreground':True,'dialogs':list(self.dialogs),'controls':{'a':{'name':'이름','role':'Edit','rect':(0,0,10,10),'value':self.value,'toggle':None}}}
+    def type_text(self,hwnd,text,target=None,replace=False): self.value=text
+
+def test_continuous_verification_detects_external_change_and_dialog():
+    for drift in ('value','dialog'):
+        desktop=VerifiedDesktop(); tools=Tools(desktop); events=[]; tools.begin_verification(events.append)
+        context={'window':{'hwnd':1,'app':'chrome'}}
+        assert tools.run('find',{'query':'이름'},context)['ok']
+        assert tools.run('type_text',{'text':'Alice'},context)['ok']
+        if drift=='value': desktop.value='someone else'
+        else: desktop.dialogs=['Unexpected dialog']
+        result=tools.run('type_text',{'text':'Bob'},context)
+        assert not result['ok'] and result['verification_failed']
+        assert desktop.value!='Bob'
+        assert tools.final_verification()
+        assert {'pre','post','checkpoint','final'} <= {event['phase'] for event in events}
+        assert 'someone else' not in str(events)
+
+def test_chunk_typing_stops_after_first_mismatching_chunk():
+    import pytest
+    from types import SimpleNamespace
+    from cueglide.hud.tools import verified_literal
+    pattern=SimpleNamespace(Value='',IsReadOnly=False)
+    writes=[]; events=[]
+    def set_value(value): writes.append(value); pattern.Value=value+'external' if len(writes)==2 else value
+    pattern.SetValue=set_value
+    node=SimpleNamespace(GetValuePattern=lambda:pattern,ControlTypeName='EditControl',IsMultiline=False)
+    with pytest.raises(RuntimeError): verified_literal(node,'abcdefghijklmnopqrstuvwxyz',lambda:None,lambda unit:None,emit=events.append)
+    assert writes==['abcdefgh','abcdefghijklmnop']
+    assert events[0]['phase']=='chunk' and events[0]['ok']
+
+def test_verification_fake_latency_budget():
+    import statistics,time
+    desktop=VerifiedDesktop(); tools=Tools(desktop); tools.begin_verification()
+    context={'window':{'hwnd':1,'app':'chrome'}}
+    assert tools.run('find',{'query':'이름'},context)['ok']
+    costs=[]
+    for _ in range(50):
+        start=time.perf_counter(); assert tools.run('type_text',{'text':'Alice'},context)['ok']; costs.append((time.perf_counter()-start)*1000)
+    print('fake verification step p50_ms=%.3f p95_ms=%.3f'%(statistics.median(costs),sorted(costs)[47]))
+    assert statistics.median(costs)<150
+
+def test_verification_missing_capability_blocks_second_mutation():
+    class Unverifiable:
+        def __init__(self): self.calls=[]
+        def open_app(self,name): self.calls.append(name); return {'hwnd':1,'title':'Chrome','app':'chrome'}
+    desktop=Unverifiable(); tools=Tools(desktop); events=[]; tools.begin_verification(events.append); context={}
+    assert tools.run('open_app',{'name':'chrome'},context)['ok']
+    second=tools.run('open_app',{'name':'chrome'},context)
+    assert not second['ok'] and second['verification_failed'] and desktop.calls==['chrome']
+    assert second['key']=='server.error.verification_unavailable'
+    assert tools.final_verification()==['verification_unavailable']
+    assert any(event['ok'] is False and event.get('reason')=='verification_unavailable' for event in events)
+
+def test_platform_error_precedes_missing_verification_gate():
+    from cueglide.hud.platform import PlatformUnavailable
+    class Backend:
+        system='darwin'
+        def open_app(self,name): return {'hwnd':1,'title':'Chrome','app':'chrome'}
+    desktop=Backend(); tools=Tools(desktop); context={}
+    assert tools.run('open_app',{'name':'chrome'},context)['ok']
+    assert tools.run('press_keys',{'keys':'win+r'},context)['key']=='server.error.platform'
+    def unavailable(hwnd): raise PlatformUnavailable('pyobjc')
+    desktop.document_state=unavailable
+    assert tools.run('type_text',{'text':'test'},context)['key']=='server.error.platform'
+
+def test_legacy_verification_checks_post_checkpoint_and_final_values():
+    desktop=FakeDesktop(); desktop.value=''
+    desktop.document_state=lambda hwnd:{'value':desktop.value}
+    desktop.typed_value_matches=lambda hwnd,target:desktop.value=='first'
+    desktop.type_text=lambda *args:setattr(desktop,'value','first')
+    tools=Tools(desktop); tools.targets['a']=Target('a','이름','Edit',(0,0,10,10))
+    context={'window':{'hwnd':1,'app':'chrome'},'target_id':'a'}; events=[]; tools.begin_verification(events.append)
+    assert tools.run('type_text',{'text':'first'},context)['ok']
+    assert tools.run('list_windows',{},context)['ok']
+    desktop.value='external'
+    assert not tools.run('list_windows',{},context)['ok']
+    assert tools.final_verification()
+    assert {'pre','post','checkpoint','final'} <= {event['phase'] for event in events}
+
+def test_partial_typing_reports_masked_changed_readback(monkeypatch):
+    import pytest
+    from types import SimpleNamespace
+    import cueglide.hud.tools as module
+    node=SimpleNamespace(value='',IsPassword=False)
+    monkeypatch.setattr(module,'_read_control_text',lambda node:node.value)
+    def interrupted(): node.value='010-1234-56784r'; raise RuntimeError('foreground changed')
+    with pytest.raises(module.DesktopError) as error: module._type_with_readback(node,interrupted)
+    assert error.value.code=='partial_input'
+    assert node.value not in str(error.value.values)
+    assert '●' in error.value.values['readback']
+    node.value='old'
+    with pytest.raises(RuntimeError) as error: module._type_with_readback(node,lambda:(_ for _ in ()).throw(RuntimeError('unchanged')))
+    assert not isinstance(error.value,module.DesktopError)
+
+def test_window_query_candidates_are_masked_and_never_switch_context():
+    d=FakeDesktop()
+    d.list_windows=lambda:[{'hwnd':1,'title':'Practice form','app':'msedge.exe'}, {'hwnd':2,'title':'4111-1111-1111-1234','app':'chrome'}, {'hwnd':3,'title':'도깨비 · DOKKAEBI','app':'edge'}]
+    d.foreground_hwnd=lambda:1
+    tools=Tools(d); context={'window':{'hwnd':2,'title':'original'}}
+    result=tools.run('find',{'query':'Password','window':'missing form'},context)
+    assert not result['ok'] and result['key']=='server.error.window_query_mismatch'
+    assert context['window']['hwnd']==2
+    assert len(result['candidates'])==2
+    assert result['foreground_candidate']=={'title':'practice form','foreground':True}
+    assert '4111-1111-1111-1234' not in str(result)
+    assert '도깨비 · DOKKAEBI' not in str(result)
+
+def test_file_name_field_requires_permission_and_browser_dialog_is_sensitive():
+    from cueglide.hud.tools import classify
+    action={'name':'type_text','args':{'text':'C:/example/report.txt'}}
+    for label in ('파일 이름(N):','File name:'):
+        context={'window':{'hwnd':1,'app':'notepad.exe'},'target':{'name':label,'role':'Edit'}}
+        assert classify(action,context)=='unpermitted'
+        context['window']['app']='msedge.exe'
+        assert classify(action,context)=='sensitive'
+
+def test_card_mask_reveals_only_last_four_but_password_reveals_no_digits():
+    from cueglide.hud.tools import masked
+    from types import SimpleNamespace
+    tools=Tools(FakeDesktop())
+    secret='４１１１／１１１１／１１１１／１２３４'
+    assert masked(secret)=='●●●● ●●●● ●●●● 1234'
+    tools.targets['password']=SimpleNamespace(key='password',label='Password',role='Edit',protected=True)
+    public=tools.mask_args('type_text',{'text':secret},{'target_id':'password'})
+    assert public['text']=='●●●● ('+str(len(secret))+'자)'
+    assert '1234' not in public['text']
+
+def test_tools_context_and_allowlist():
+    d=FakeDesktop(); o=Overlay(); t=Tools(d,o); c={}
+    assert not t.run('open_app',{'name':'cmd'},c)['ok']
+    assert t.run('open_app',{'name':'chrome'},c)['ok']
+    assert t.run('find',{'query':'주소'},c)['ok']
+    assert o.rect==(0,0,10,10)
+    assert t.run('click',{},c)['ok']
+    assert d.calls[-1]==('click','a')
+
+def test_unknown_and_missing_target():
+    t=Tools(FakeDesktop()); c={'window':{'hwnd':1}}
+    assert not t.run('shell',{},c)['ok']
+    assert not t.run('click',{},c)['ok']
+    assert t.high_risk('press_keys',{'keys':'Alt+F4'},c)
+
+
+def test_safe_error_categories_and_window_summary():
+    from cueglide.hud.tools import DesktopError
+    d=FakeDesktop(); tools=Tools(d)
+    assert 'Chrome' in tools.run('list_windows',{}, {})['say']
+    def fail(name): raise DesktopError('foreground')
+    d.open_app=fail
+    result=tools.run('open_app',{'name':'notepad'}, {})
+    assert not result['ok'] and '앞으로' in result['say']
+    def secret(name): raise PermissionError('DO_NOT_EXPOSE')
+    d.open_app=secret
+    result=tools.run('open_app',{'name':'notepad'}, {})
+    assert 'DO_NOT_EXPOSE' not in result['say'] and '권한' in result['say']
+
+def test_policy_checks_actual_process_and_filters_windows():
+    from cueglide.hud.policy import Policy
+    d=FakeDesktop(); t=Tools(d,policy=Policy(allowed_apps=('notepad',)))
+    assert not t.run('click',{}, {'window':{'hwnd':1,'app':'notepad'}})['ok']
+    assert t.run('list_windows',{}, {})['data']==[]
+    assert not t.run('open_app',{'name':'chrome'}, {})['ok']
+
+def test_vision_fallback_look_click_and_verify():
+    d=FakeDesktop(); d.snapshot=lambda hwnd:[]; clicked=[]
+    d.click_vision=lambda hwnd,target:clicked.append(target) or '클릭했습니다.'
+    class Vision:
+        def locate(self,query,hwnd,model): return [{'name':'보내기','rect':[1,2,10,20],'confidence':.9,'source':'vision'}]
+        def describe(self,hwnd,question,model): return '화면 설명입니다.'
+        def verify(self,hwnd,expectation,model): return False,'결과가 불확실합니다.'
+    t=Tools(d,vision=Vision(),model=lambda messages:'',verify_click=True)
+    t._ensure_vision=lambda:None
+    c={'window':{'hwnd':1,'app':'chrome'}}
+    assert t.run('look',{'question':'무엇이 보여'},c)['ok']
+    result=t.run('find',{'query':'보내기'},c)
+    assert result['data'][0]['source']=='vision' and t.target_source({},c)=='vision'
+    result=t.run('click',{},c)
+    assert result['ok'] and clicked and result['data']['verified'] is False
+
+def test_cloud_vision_blocks_before_capture_and_before_send():
+    from cueglide.hud.policy import Policy
+    from cueglide.hud.models import get,config_for
+    from dataclasses import replace
+    from cueglide.hud.tools import CloudVisionDenied
+    import pytest
+    called=[]
+    class Vision:
+        def capture(self,hwnd): called.append('capture'); return b'png',(0,0,10,10)
+        def describe(self,hwnd,question,model): called.append('describe'); return model([])
+        def locate(self,*args): called.append('locate'); return []
+    registered={'id':'vision-test','name':'Test vision','kind':'openai','base_url':'https://vision.example.invalid/v1','model':'test-model','enabled':True,'vision':True}
+    settings={'endpoints':[registered]}
+    policy=Policy(allowed_apps=('chrome',),allowed_model_hosts=('vision.example.invalid',),trusted_vision_hosts=(),cloud_vision=False,audit=False,endpoints=(registered,),endpoints_configured=True)
+    d=FakeDesktop(); d.snapshot=lambda hwnd:[]
+    model=get('vision-test',policy=policy,settings=settings)
+    assert config_for(model.id,policy,settings=settings)[0]==registered['base_url']
+    t=Tools(d,vision=Vision(),model=model,policy=policy)
+    context={'window':{'hwnd':1,'app':'chrome'}}
+    for name,args in [('look',{'question':'화면'}),('find',{'query':'찾기'})]:
+        result=t.run(name,args,context)
+        assert not result['ok'] and result['key']==('server.error.cloud_vision' if name=='look' else 'server.error.not_found')
+    assert not called
+    allowed=replace(policy,cloud_vision=True)
+    t.policy=allowed; t._vision_adapter=lambda:lambda messages:called.append('sent')
+    guarded=t._vision_model(); t.policy=policy
+    with pytest.raises(CloudVisionDenied): guarded([])
+    assert not called
+
+def test_msg_catalog_and_fallback(tmp_path,monkeypatch):
+    import json
+    from cueglide.hud import tools
+    path=tmp_path/'messages.json'
+    path.write_text(json.dumps({'en':{'server.tool.open_app':'Open app','server.windows.list':'Windows: {windows}'}}))
+    monkeypatch.setattr(tools,'I18N_PATH',path)
+    assert tools.msg('server.tool.open_app','en-US')=='Open app'
+    assert tools.msg('server.windows.list','en',windows='Chrome')=='Windows: Chrome'
+    assert tools.msg('server.error.cloud_vision','xx')==tools.FALLBACK['server.error.cloud_vision']
+
+def test_literal_text_never_parses_key_syntax():
+    from cueglide.hud.tools import type_literal
+    for text in ('{Win}r','{Enter}','{{','^c','한글\ntext','😀'):
+        values=[]
+        class Pattern:
+            IsReadOnly=False
+            Value=''
+            def SetValue(self,value): values.append(value); self.Value=value
+        class Node:
+            def GetValuePattern(self): return Pattern()
+        type_literal(Node(),text,lambda:None,lambda unit:(_ for _ in ()).throw(AssertionError()))
+        assert values==[text]
+        units=[]
+        type_literal(object(),text,lambda:None,units.append)
+        actual=b''.join(u.to_bytes(2,'little') for u in units).decode('utf-16-le')
+        assert actual==text
+
+def test_literal_input_stops_when_focus_changes():
+    import pytest
+    from cueglide.hud.tools import type_literal
+    units=[]
+    def check():
+        if units: raise RuntimeError('focus changed')
+    with pytest.raises(RuntimeError): type_literal(object(),'abc',check,units.append)
+    assert units==[ord('a')]
+
+def test_type_tool_passes_literal_and_newline_is_high_risk():
+    d=FakeDesktop(); t=Tools(d); context={'window':{'hwnd':1}}
+    for text in ('{Win}r','{Enter}','{{','^c'):
+        assert t.run('type_text',{'text':text},context)['ok']
+        assert d.calls[-1]==('type',text)
+    assert t.high_risk('type_text',{'text':'first\nsecond'},context)
+
+def test_vision_click_revalidation_budget_without_real_input(monkeypatch):
+    import threading,time
+    import pytest
+    from cueglide.hud.tools import Desktop
+    from cueglide import windows
+    for changed_again in (False,True):
+        pointer=[(0,0)]; sent=[]; retries=[]; checks=[]
+        class User:
+            def SetCursorPos(self,x,y): pointer[0]=(x,y); return True
+            def SendInput(self,*args): sent.append(True); return 2
+        class Vision:
+            def capture(self,hwnd): return b'pixels',(0,0,100,100)
+            def region_matches(self,*args): checks.append(True); return len(checks)>1 and not changed_again
+            def revalidate(self,*args): retries.append(True); return True
+        monkeypatch.setattr(windows,'user',User())
+        monkeypatch.setattr(windows,'_CLICK_LOCK',threading.Lock())
+        monkeypatch.setattr(windows,'_window',lambda hwnd:((hwnd,1,'test',(0,0,100,100),96),None))
+        monkeypatch.setattr(windows,'_pointer',lambda:pointer[0])
+        monkeypatch.setattr(windows,'_check_surface',lambda *args:None)
+        target={'rect':(10,10,20,20),'query':'target','baseline':(b'old',(0,0,100,100)),'observed_at':time.monotonic(),'_vision':Vision(),'_model':lambda *args:None}
+        if changed_again:
+            with pytest.raises(RuntimeError): Desktop().click_vision(1,target)
+            assert not sent
+        else:
+            Desktop().click_vision(1,target); assert sent==[True]
+        assert retries==[True]
+
+def test_council_and_tools_share_classifier():
+    from cueglide.hud import council,tools
+    assert council.classify is tools.classify
+    assert council.HIGH_WORDS is tools.HIGH_WORDS and council.HIGH_KEYS is tools.HIGH_KEYS
+    t=Tools(FakeDesktop())
+    for keys in tools.HIGH_KEYS:
+        args={'keys':keys.upper()}
+        assert t.high_risk('press_keys',args,{})
+        assert council.classify({'name':'press_keys','args':args})=='sensitive'
+        assert tools.classify_risk({'name':'press_keys','args':args})=='high'
+    assert council.classify({'name':'type_text','args':{'text':'line\nbreak'}})=='sensitive'
+    assert council.classify({'name':'click','args':{}},{'target':{'name':'safe','source':'vision'}})=='sensitive'
+    assert tools.classify_risk({'name':'click','args':{}},{'target':{'name':'safe','source':'vision'}})=='high'
+
+def test_literal_preserves_nonempty_multiline_and_never_retries_partial_write():
+    import pytest
+    from cueglide.hud.tools import type_literal
+    class Pattern:
+        IsReadOnly=False
+        Value='existing\nnotes'
+        writes=[]
+        def SetValue(self,value): self.writes.append(value); self.Value=value
+    class Node:
+        ControlTypeName='EditControl'; IsMultiline=True
+        def GetValuePattern(self): return pattern
+    pattern=Pattern(); units=[]
+    assert type_literal(Node(),'append',lambda:None,units.append)=='unicode'
+    assert pattern.Value=='existing\nnotes' and not pattern.writes
+    assert type_literal(Node(),'replace',lambda:None,units.append,replace=True)=='value_pattern'
+    assert pattern.Value=='replace'
+    def partial(value): pattern.Value='partial'; raise RuntimeError()
+    pattern.SetValue=partial; units.clear()
+    with pytest.raises(RuntimeError): type_literal(Node(),'wanted',lambda:None,units.append,replace=True)
+    assert not units
+
+def test_pattern_probe_failure_uses_literal_unicode(caplog):
+    import logging
+    from cueglide.hud.tools import type_literal
+    class Node:
+        def GetValuePattern(self): raise RuntimeError('unsupported')
+    units=[]
+    with caplog.at_level(logging.INFO):
+        assert type_literal(Node(),'{Win}r',lambda:None,units.append)=='unicode'
+    assert ''.join(chr(x) for x in units)=='{Win}r'
+    assert 'path=unicode' in caplog.text and '{Win}r' not in caplog.text
+
+def test_uia_wins_parallel_search_and_cancels_vision_without_waiting():
+    import threading,time
+    started=threading.Event(); cancelled=threading.Event()
+    d=FakeDesktop()
+    def snapshot(hwnd):
+        assert started.wait(1)
+        return [Target('ui','주소창','Edit',(0,0,10,10))]
+    d.snapshot=snapshot
+    class Vision:
+        def locate(self,query,hwnd,model,*,cancel=None,**kwargs):
+            started.set(); assert cancel.wait(1); cancelled.set(); return []
+    t=Tools(d,vision=Vision(),model=lambda messages:''); t._ensure_vision=lambda:None
+    start=time.monotonic(); result=t.run('find',{'query':'주소창'},{'window':{'hwnd':1}})
+    assert result['ok'] and result['data'][0]['source']=='uia'
+    assert time.monotonic()-start<.5 and cancelled.wait(.5)
+    assert not t.vision_targets
+
+def test_region_limits_every_capture_and_look_to_roi():
+    calls=[]; d=FakeDesktop(); d.snapshot=lambda hwnd:[]
+    class Vision:
+        def capture(self,hwnd,*,roi=None,**kwargs): calls.append(('capture',roi)); return b'png',roi
+        def locate(self,query,hwnd,model,*,roi=None,**kwargs): calls.append(('locate',roi)); return []
+        def describe(self,hwnd,question,model,*,roi=None,**kwargs): calls.append(('describe',roi)); return '선택 영역'
+    t=Tools(d,vision=Vision(),model=lambda messages:''); t._ensure_vision=lambda:None
+    c={'window':{'hwnd':1},'region':{'rect':[10,20,50,60],'hwnd':1,'set_at':t.clock()}}
+    t.run('find',{'query':'없음'},c)
+    assert t.run('look',{'question':'이거'},c)['ok']
+    assert calls and all(roi==(10,20,50,60) for _,roi in calls)
+
+def test_vision_ids_expire_after_30_seconds_but_find_can_refresh():
+    d=FakeDesktop(); t=Tools(d); t.clock=lambda:31
+    t.targets['vision:x']=Target('vision:x','주소창','Edit',(0,0,10,10))
+    t.vision_targets['vision:x']={'observed_at':0}
+    c={'window':{'hwnd':1},'target_id':'vision:x'}
+    assert t.run('click',{},c)['key']=='server.error.stale_target'
+    assert t.run('find',{'query':'주소창'},c)['ok']
+    assert not any(x[0]=='click' for x in d.calls)
+
+def test_frame_cache_is_reused_and_replaced_and_model_id_preserved():
+    import threading
+    caches=[]
+    class Cache:
+        def __init__(self,hwnd,**kwargs): self.hwnd=hwnd; self.kwargs=kwargs; self.closed=threading.Event(); caches.append(self)
+        def start(self): return self
+        def close(self): self.closed.set()
+    class Vision: FrameCache=Cache
+    class Model:
+        model='qwen2.5-vl'
+        def vision(self,messages,cancel=None): return ''
+    t=Tools(FakeDesktop(),vision=Vision(),model=Model()); t._ensure_vision=lambda:None
+    c={'window':{'hwnd':1}}
+    first=t.warm(c); assert t.warm(c) is first and len(caches)==1
+    assert first.kwargs['maximum']==1024 and first.kwargs['model_id']=='qwen2.5-vl'
+    t.depth='fast'; second=t.warm(c)
+    assert second is not first and first.closed.wait(.5) and second.kwargs['maximum']==768
+    t.close(); assert second.closed.wait(.5)
+
+def test_configured_vision_trust_and_explicit_admin_override():
+    import pytest
+    from dataclasses import replace
+    from cueglide.hud.models import get,config_for
+    from cueglide.hud.policy import Policy
+    from cueglide.hud.tools import check_vision_policy,CloudVisionDenied
+    registered={'id':'registered','name':'Test vision','kind':'openai','base_url':'https://vllm.example.invalid/v1','model':'test-model','enabled':True,'vision':True}
+    settings={'endpoints':[registered]}
+    p=Policy(allowed_model_hosts=('vllm.example.invalid',),trusted_vision_hosts=('vllm.example.invalid',),endpoints=(registered,),endpoints_configured=True)
+    model=get('registered',policy=p,settings=settings)
+    assert config_for(model.id,p,settings=settings)[0]==registered['base_url']
+    check_vision_policy(model,p)
+    with pytest.raises(CloudVisionDenied): check_vision_policy(model,replace(p,trusted_vision_hosts=()))
+    with pytest.raises(CloudVisionDenied): check_vision_policy(model,replace(p,trusted_vision_hosts=('other.example.invalid',)))
+    check_vision_policy(model,p)
+    external=dict(registered,base_url='https://external.example.invalid/v1')
+    external_policy=replace(p,endpoints=(external,))
+    external_model=get('registered',policy=external_policy,settings={'endpoints':[external]})
+    with pytest.raises(CloudVisionDenied): check_vision_policy(external_model,external_policy)
+
+def test_hud_window_is_excluded_from_focus_and_find():
+    d=FakeDesktop(); d.list_windows=lambda:[{'hwnd':1,'title':'도깨비 · DOKKAEBI','app':'edge'}]
+    t=Tools(d)
+    assert not t.run('focus_window',{'query':'도깨비'}, {})['ok']
+    assert not t.run('find',{'query':'주소'}, {'window':d.list_windows()[0]})['ok']
+
+def test_snapshot_uses_browser_page_controls(monkeypatch):
+    from cueglide import windows
+    from cueglide.hud.tools import Desktop
+    calls=[]
+    monkeypatch.setattr(windows,'snapshot',lambda hwnd,**kwargs:calls.append((hwnd,kwargs)) or [])
+    Desktop().snapshot(7)
+    assert calls==[(7,{'page':True})]
+
+def test_platform_app_list_and_error_detail():
+    from cueglide.hud.tools import app_names,canonical_app
+    from cueglide.hud.platform import PlatformUnavailable
+    assert 'paint' not in app_names('darwin')
+    assert canonical_app('TextEdit')=='notepad' and canonical_app('Finder')=='explorer'
+    d=FakeDesktop()
+    def fail(name): raise PlatformUnavailable('accessibility')
+    d.open_app=fail
+    result=Tools(d).run('open_app',{'name':'chrome'}, {})
+    assert result['key']=='server.error.platform' and '손쉬운 사용' in result['say']
+
+def test_unavailable_frame_cache_falls_back_to_scoped_capture():
+    calls=[]
+    class Cache:
+        def get(self): raise RuntimeError('window not foreground')
+    class Vision:
+        def capture(self,hwnd,**kwargs): calls.append(kwargs); return b'frame',kwargs['roi']
+    t=Tools(FakeDesktop(),vision=Vision())
+    result=t._frame(Cache(),1,(1,2,3,4),768,'qwen2.5-vl')
+    assert result==(b'frame',(1,2,3,4)) and calls[0]['roi']==(1,2,3,4)
+
+def test_empty_window_list_explains_filters_without_leaking_titles():
+    from cueglide.hud.policy import Policy
+    d=FakeDesktop(); calls=[]
+    def windows():
+        calls.append(True)
+        return [{'hwnd':1,'title':'private-bb','app':'bb.exe'}, {'hwnd':2,'title':'private-codec','app':'codec.exe'}, {'hwnd':3,'title':'도깨비 · DOKKAEBI','app':'edge'}]
+    d.list_windows=windows
+    t=Tools(d,policy=Policy(allowed_apps=('chrome','notepad','edge')))
+    result=t.run('list_windows',{}, {})
+    assert result['ok'] and result['data']==[] and result['values']=={'count':3}
+    assert result['key']=='server.windows.filtered_empty'
+    assert '3' in result['say'] and '크롬' in result['say'] and '메모장' in result['say']
+    assert 'private-' not in result['say'] and len(calls)==1
+    d.list_windows=lambda:[]
+    result=t.run('list_windows',{}, {})
+    assert result['key']=='server.windows.no_controllable' and result['values']=={'count':0}
+    assert '제어 가능한 창' in result['say'] and '제외' not in result['say']
+
+def test_owned_popup_focus_reuses_shared_windows_helper(monkeypatch):
+    from types import SimpleNamespace
+    from cueglide.hud.tools import Desktop
+    from cueglide import windows
+    pids={1:10,2:10,3:20,4:10}
+    roots={2:1,3:1,4:4}
+    import sys
+    from contextlib import nullcontext
+    def class_name(handle,buf,size): buf.value='Chrome_WidgetWin_1'; return len(buf.value)
+    modal=SimpleNamespace(IsModal=False)
+    popup=SimpleNamespace(NativeWindowHandle=2,ClassName='Chrome_WidgetWin_1',GetWindowPattern=lambda:modal)
+    monkeypatch.setitem(sys.modules,'uiautomation',SimpleNamespace(UIAutomationInitializerInThread=nullcontext,ControlFromHandle=lambda hwnd:popup))
+    user=SimpleNamespace(GetAncestor=lambda handle,kind:roots.get(handle),GetForegroundWindow=lambda:2,GetClassNameW=class_name,IsWindowEnabled=lambda hwnd:True)
+    monkeypatch.setattr(windows,'user',user)
+    monkeypatch.setattr(windows,'_pid',pids.get)
+    d=Desktop(); monkeypatch.setattr(d,'_api',lambda:SimpleNamespace(user=user))
+    assert d._foreground_belongs(1) and d._owned_handle(1,1)
+    modal.IsModal=True; assert not d._foreground_belongs(1)
+    modal.IsModal=False
+    assert not d._owned_handle(1,3) and not d._owned_handle(1,4) and not d._owned_handle(1,0)
+    calls=[]
+    monkeypatch.setattr(windows,'_foreground_matches',lambda hwnd,fg:calls.append((hwnd,fg)) or True)
+    assert d._foreground_belongs(1) and calls==[(1,2)]
+
+
+def test_input_tools_refocus_context_window_from_hud_before_dispatch():
+    class Desktop(FakeDesktop):
+        def __init__(self): super().__init__(); self.foreground=9; self.steps=[]
+        def focus_window(self,window): self.steps.append('focus'); self.foreground=window['hwnd']
+        def type_text(self,hwnd,text,target=None): assert self.foreground==hwnd; self.steps.append('type')
+        def press_keys(self,hwnd,keys): assert self.foreground==hwnd; self.steps.append('keys')
+        def click(self,hwnd,target): assert self.foreground==hwnd; self.steps.append('click')
+    d=Desktop(); t=Tools(d); t.targets['t']=Target('t','입력','Edit',(0,0,10,10))
+    context={'window':{'hwnd':1,'title':'Chrome','app':'chrome'},'target_id':'t'}
+    for name,args,expected in [('type_text',{'text':'hello'},'type'),('press_keys',{'keys':'ctrl+l'},'keys'),('click',{},'click')]:
+        d.foreground=9
+        # Each case starts with a freshly selected target; Ctrl+L intentionally clears it.
+        context['target_id']='t'
+        result=t.run(name,args,context)
+        assert result['ok'] and d.steps[-2:]==['focus',expected]
+    d.list_windows=lambda:[{'hwnd':1,'title':'도깨비 · DOKKAEBI','app':'edge'}]
+    before=len(d.steps)
+    assert not t.run('press_keys',{'keys':'enter'},context)['ok']
+    assert len(d.steps)==before
+
+def test_unicode_success_requires_readback_not_just_dispatched_keys():
+    import pytest
+    from cueglide.hud.tools import verified_literal,DesktopError
+    class Node:
+        IsReadOnly=True; Value='old'
+        def GetValuePattern(self): return self
+    node=Node()
+    with pytest.raises(DesktopError) as error: verified_literal(node,'hello',lambda:None,lambda unit:None)
+    assert error.value.code=='input_unverified'
+    assert verified_literal(node,'hello',lambda:None,lambda unit:setattr(node,'Value',node.Value+chr(unit)))=='unicode'
+    assert node.Value=='oldhello'
+
+def test_focus_tree_allows_autocomplete_but_rejects_modal_and_nonedit_popup():
+    from types import SimpleNamespace
+    import pytest
+    from cueglide.hud.tools import check_focus_tree,DesktopError
+    root=SimpleNamespace(ControlTypeName='WindowControl',NativeWindowHandle=1,Name='Browser',GetParentControl=lambda:None)
+    edit=SimpleNamespace(ControlTypeName='EditControl',NativeWindowHandle=0,Name='Address',GetParentControl=lambda:root,GetRuntimeId=lambda:[11])
+    root_of=lambda hwnd:hwnd
+    title=lambda hwnd:{1:'Browser',2:'Sync account'}.get(hwnd,'Unknown')
+    assert check_focus_tree(edit,1,2,root_of,title)==(11,)
+    modal=SimpleNamespace(ControlTypeName='WindowControl',NativeWindowHandle=2,Name='Sync account',GetParentControl=lambda:None)
+    button=SimpleNamespace(ControlTypeName='ButtonControl',NativeWindowHandle=0,Name='Confirm',GetParentControl=lambda:modal,GetRuntimeId=lambda:[12])
+    with pytest.raises(DesktopError) as error: check_focus_tree(button,1,2,root_of,title)
+    assert error.value.code=='dialog' and error.value.values['title']=='Sync account'
+    button.GetParentControl=lambda:root
+    with pytest.raises(DesktopError): check_focus_tree(button,1,2,root_of,title)
+
+def test_failed_input_blocks_followup_enter_even_if_fake_backend_would_accept():
+    from cueglide.hud.tools import DesktopError
+    d=FakeDesktop()
+    def fail(*args): raise DesktopError('input_unverified')
+    d.type_text=fail
+    t=Tools(d); context={'window':{'hwnd':1,'title':'Chrome','app':'chrome'}}
+    assert not t.run('type_text',{'text':'missing'},context)['ok']
+    result=t.run('press_keys',{'keys':'enter'},context)
+    assert not result['ok'] and result['key']=='server.error.input_unverified'
+    assert not d.calls
+
+def test_native_press_keys_rejects_modal_before_send(monkeypatch):
+    import sys
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    import pytest
+    from cueglide.hud.tools import Desktop,DesktopError
+    sent=[]
+    monkeypatch.setitem(sys.modules,'uiautomation',SimpleNamespace(UIAutomationInitializerInThread=nullcontext,SendKeys=sent.append))
+    d=Desktop(); monkeypatch.setattr(d,'_ensure_input_window',lambda hwnd:None)
+    d._last_focus=(1,(11,)); d._last_input_verified=True
+    def modal(*args,**kwargs): raise DesktopError('dialog',title='Sync account')
+    monkeypatch.setattr(d,'_checked_focus',modal)
+    with pytest.raises(DesktopError): d.press_keys(1,'enter')
+    assert not sent
+
+def test_enter_uses_explicit_target_instead_of_old_address_focus(monkeypatch):
+    import sys
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    import pytest
+    from cueglide.hud.tools import Desktop,DesktopError
+    sent=[]; seen=[]
+    monkeypatch.setitem(sys.modules,'uiautomation',SimpleNamespace(UIAutomationInitializerInThread=nullcontext,SendKeys=sent.append))
+    d=Desktop(); monkeypatch.setattr(d,'_ensure_input_window',lambda hwnd:None)
+    d._last_focus=(1,(11,)); d._last_input_verified=True
+    target=Target('new','New target','Button',(0,0,5,5))
+    def check(auto,hwnd,target=None,expected=None):
+        seen.append((target,expected)); raise DesktopError('focus_target')
+    monkeypatch.setattr(d,'_checked_focus',check)
+    with pytest.raises(DesktopError): d.press_keys(1,'enter',target=target)
+    assert seen==[(target,None)] and not sent
+
+def test_ctrl_l_invalidates_previous_page_target():
+    d=FakeDesktop(); t=Tools(d)
+    context={'window':{'hwnd':1},'target_id':'old','target':{'name':'Old page edit'}}
+    assert t.run('press_keys',{'keys':'ctrl+l'},context)['ok']
+    assert context['target_id'] is None and context['target'] is None and context['_address_focused']
+
+
+def test_main_document_and_pane_can_establish_address_without_target(monkeypatch):
+    import sys
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from cueglide import windows
+    from cueglide.hud.tools import Desktop
+    root=SimpleNamespace(ControlTypeName='WindowControl',NativeWindowHandle=1,Name='Edge',GetParentControl=lambda:None)
+    edit=SimpleNamespace(ControlTypeName='EditControl',NativeWindowHandle=0,Name='주소창',IsPassword=False,GetParentControl=lambda:root,GetRuntimeId=lambda:[12])
+    for role in ('DocumentControl','PaneControl'):
+        # A valid main-window focus need not expose a target RuntimeId yet.
+        page=SimpleNamespace(ControlTypeName=role,NativeWindowHandle=0,Name='blank',IsPassword=False,GetParentControl=lambda:root,GetRuntimeId=lambda:[])
+        state={'focus':page,'pending':0}; sent=[]
+        def focused():
+            if state['pending']:
+                state['pending']-=1
+                if not state['pending']: state['focus']=edit
+            return state['focus']
+        def send(keys):
+            sent.append(keys)
+            if keys=='{Ctrl}l': state['pending']=3
+        monkeypatch.setitem(sys.modules,'uiautomation',SimpleNamespace(UIAutomationInitializerInThread=nullcontext,GetFocusedControl=focused,SendKeys=send))
+        monkeypatch.setattr(windows,'user',SimpleNamespace(GetForegroundWindow=lambda:1,GetAncestor=lambda hwnd,kind:hwnd))
+        monkeypatch.setattr(windows,'_title',lambda hwnd:'Edge')
+        monkeypatch.setattr(windows,'_check_keys',lambda:None)
+        desktop=Desktop()
+        monkeypatch.setattr(desktop,'_foreground_belongs',lambda hwnd:True)
+        monkeypatch.setattr(desktop,'_foreground',lambda hwnd:None)
+        monkeypatch.setattr(desktop,'list_windows',lambda:[{'hwnd':1,'title':'Edge','app':'msedge.exe'}])
+        monkeypatch.setattr(desktop,'verification_snapshot',lambda hwnd:{'title':'Edge','url':None,'foreground':True,'dialogs':[],'controls':{}})
+        tools=Tools(desktop,Overlay()); context={'window':{'hwnd':1,'title':'Edge','app':'msedge.exe'},'_input_unverified':True}
+        desktop._last_input_verified=False
+        assert tools.run('focus_window',{'query':'Edge'},context)['ok']
+        assert not context['_input_unverified'] and desktop._last_input_verified is None
+        assert tools.run('press_keys',{'keys':'escape'},context)['ok']
+        context['_input_unverified']=True; desktop._last_input_verified=False
+        assert tools.run('press_keys',{'keys':'ctrl+l'},context)['ok']
+        assert desktop._last_focus==(1,(12,)) and not context['_input_unverified']
+        assert desktop._last_input_verified is None
+        assert tools.run('press_keys',{'keys':'enter'},context)['ok']
+        assert sent==['{Esc}','{Ctrl}l','{Enter}']
+
+
+def test_find_success_clears_failed_input_guard_but_empty_find_does_not():
+    desktop=FakeDesktop(); reset=[]
+    desktop.reset_input_guard=lambda:reset.append(True)
+    tools=Tools(desktop); context={'window':{'hwnd':1},'_input_unverified':True}
+    assert tools.run('find',{'query':'주소창'},context)['ok']
+    assert not context['_input_unverified'] and reset==[True]
+    context['_input_unverified']=True
+    desktop.snapshot=lambda hwnd:[]
+    assert not tools.run('find',{'query':'missing'},context)['ok']
+    assert context['_input_unverified'] and reset==[True]
+
+
+def test_unbound_shortcuts_still_reject_dialog(monkeypatch):
+    import sys
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    import pytest
+    from cueglide import windows
+    from cueglide.hud.tools import Desktop,DesktopError
+    modal=SimpleNamespace(ControlTypeName='PaneControl',NativeWindowHandle=1,Name='Sync account',IsPassword=False,IsDialog=True,GetRuntimeId=lambda:[])
+    sent=[]
+    monkeypatch.setitem(sys.modules,'uiautomation',SimpleNamespace(UIAutomationInitializerInThread=nullcontext,GetFocusedControl=lambda:modal,SendKeys=sent.append))
+    monkeypatch.setattr(windows,'user',SimpleNamespace(GetForegroundWindow=lambda:1,GetAncestor=lambda hwnd,kind:hwnd))
+    monkeypatch.setattr(windows,'_title',lambda hwnd:'Edge')
+    desktop=Desktop(); monkeypatch.setattr(desktop,'_foreground_belongs',lambda hwnd:True)
+    for keys in ('ctrl+l','escape'):
+        with pytest.raises(DesktopError) as error: desktop.press_keys(1,keys)
+        assert error.value.code=='dialog'
+    assert not sent
+
+
+def test_find_distant_uia_target_outside_context_roi_and_prefer_nearby():
+    desktop=FakeDesktop(); tools=Tools(desktop)
+    previous=Target('submit','제출하기','Button',(546,255,612,281))
+    distant=Target('second','두번째 링크','Hyperlink',(70,350,168,380))
+    nearby=Target('near','근처 링크','Hyperlink',(550,300,610,320))
+    desktop.snapshot=lambda hwnd:[distant,nearby,previous]
+    context={'window':{'hwnd':1},'target_id':'submit'}; tools.targets={'submit':previous}
+    result=tools.run('find',{'query':'두번째 링크'},context)
+    assert result['ok'] and result['data'][0]['id']=='second'
+    tools.targets['submit']=previous; context['target_id']='submit'
+    result=tools.run('find',{'query':'링크'},context)
+    assert [row['id'] for row in result['data']]==['near','second']
+    context['region']={'hwnd':1,'rect':[450,150,710,380],'set_at':tools.clock()}
+    result=tools.run('find',{'query':'두번째 링크'},context)
+    assert not result['ok'] and result['key']=='server.error.not_found'
+    result=tools.run('find',{'query':'링크'},context)
+    assert result['ok'] and [row['id'] for row in result['data']]==['near']
+
+
+def test_dialog_reports_own_name_or_body_instead_of_page_title(monkeypatch):
+    import sys
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    import pytest
+    from cueglide import windows
+    from cueglide.hud.tools import Desktop,DesktopError,check_focus_tree
+    body=SimpleNamespace(ControlTypeName='TextControl',Name='도깨비 테스트 대화상자',IsPassword=False)
+    modal=SimpleNamespace(ControlTypeName='PaneControl',NativeWindowHandle=1,Name='Practice page',IsDialog=True,GetChildren=lambda:[body],GetParentControl=lambda:None)
+    focused=SimpleNamespace(ControlTypeName='ButtonControl',NativeWindowHandle=0,Name='확인',GetParentControl=lambda:modal,GetRuntimeId=lambda:[42])
+    title=lambda hwnd:'Practice page'
+    with pytest.raises(DesktopError) as error: check_focus_tree(focused,1,1,lambda hwnd:hwnd,title)
+    assert error.value.values['title']=='도깨비 테스트 대화상자'
+    monkeypatch.setattr(windows,'_title',title)
+    monkeypatch.setitem(sys.modules,'uiautomation',SimpleNamespace(UIAutomationInitializerInThread=nullcontext,GetFocusedControl=lambda:focused))
+    assert Desktop()._dialog_title(1)=='도깨비 테스트 대화상자'
+    modal.Name='실제 대화상자 이름'
+    assert Desktop()._dialog_title(1)=='실제 대화상자 이름'
+
+
+def test_edge_alert_body_is_found_below_main_window_off_focus_path(monkeypatch):
+    import sys
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    import pytest
+    from cueglide import windows
+    from cueglide.hud.tools import Desktop,DesktopError
+    page_title='도깨비 연습 페이지 - [InPrivate] - Microsoft Edge'
+    def pane(children,**extra):
+        return SimpleNamespace(ControlTypeName='PaneControl',Name='',GetChildren=lambda:children,**extra)
+    body=SimpleNamespace(ControlTypeName='TextControl',Name='도깨비 테스트 대화상자')
+    dialog=pane([pane([pane([body])])],AriaRole='alertdialog')
+    dialog.Name=page_title
+    unrelated=SimpleNamespace(ControlTypeName='TextControl',Name='페이지의 무관한 본문')
+    root=SimpleNamespace(ControlTypeName='WindowControl',NativeWindowHandle=1,Name=page_title,GetChildren=lambda:[unrelated,pane([pane([dialog])])],GetParentControl=lambda:None)
+    focus=SimpleNamespace(ControlTypeName='ButtonControl',NativeWindowHandle=0,Name='확인',GetParentControl=lambda:root,GetRuntimeId=lambda:[3])
+    auto=SimpleNamespace(UIAutomationInitializerInThread=nullcontext,GetFocusedControl=lambda:focus,ControlFromHandle=lambda hwnd:root)
+    monkeypatch.setitem(sys.modules,'uiautomation',auto)
+    monkeypatch.setattr(windows,'_title',lambda hwnd:page_title)
+    monkeypatch.setattr(windows,'user',SimpleNamespace(GetForegroundWindow=lambda:2,GetAncestor=lambda hwnd,kind:hwnd))
+    desktop=Desktop(); monkeypatch.setattr(desktop,'_foreground_belongs',lambda hwnd:True)
+    assert desktop._dialog_title(2,1)=='도깨비 테스트 대화상자'
+    with pytest.raises(DesktopError) as error: desktop._checked_focus(auto,1)
+    assert error.value.code=='dialog' and error.value.values['title']=='도깨비 테스트 대화상자'
+    dialog.AriaRole=''
+    assert desktop._dialog_title(2,1)==page_title  # Never substitute unrelated page text.
+
+
+def test_find_uia_survives_forbidden_vision_and_zero_width_window_titles():
+    from cueglide.hud.policy import Policy
+    from cueglide.hud.models import get
+    class Vision:
+        def capture(self,*args,**kwargs): raise AssertionError('must not capture')
+        def locate(self,*args,**kwargs): raise AssertionError('must not transmit')
+    desktop=FakeDesktop(); desktop.label='제출하기'
+    windows=[{'hwnd':1,'title':'도깨비 연습 페이지 - Microsoft\u200b Edge','app':'msedge.exe'},
+             {'hwnd':2,'title':'다른 페이지 - Microsoft Edge','app':'msedge.exe'}]
+    desktop.list_windows=lambda:windows
+    policy=Policy(audit=False)
+    tools=Tools(desktop,policy=policy,vision=Vision(),model=get('gemini-lite',policy))
+    context={'window':windows[0]}
+    assert tools.policy_allows('find',{'query':'제출하기','window':'Microsoft Edge'},context)
+    result=tools.run('find',{'query':'제출하기','window':'Microsoft Edge'},context)
+    assert result['ok'] and result['data'][0]['name']=='제출하기' and context['window']['hwnd']==1
+    result=tools.run('find',{'query':'제출하기','window':'없는 창'},context)
+    assert not result['ok'] and result['key']=='server.error.window_query' and context['window']['hwnd']==1
+    result=tools.run('find',{'query':'제출하기','window':'Microsoft Edge'}, {})
+    assert not result['ok'] and result['key']=='server.error.window_query'
+    tools.policy=Policy(allowed_apps=('notepad',),audit=False)
+    result=tools.run('find',{'query':'제출하기','window':'Microsoft Edge'},context)
+    assert not result['ok'] and result['key']=='server.agent.policy'
+
+
+def test_look_uses_whole_window_cache_unless_user_region_selected():
+    from types import SimpleNamespace
+    calls=[]
+    class Cache:
+        def __init__(self,hwnd,**kwargs): self.roi=kwargs['roi']; calls.append(('cache',self.roi))
+        def start(self): pass
+        def close(self): pass
+        def get(self): return ('frame',self.roi)
+    class Vision:
+        FrameCache=Cache
+        def _ask(self,hwnd,question,model,**kwargs):
+            calls.append(('ask',kwargs['roi']))
+            assert kwargs['frame_cache'].get()==('frame',kwargs['roi'])
+            return ('전체 창 설명',None)
+    tools=Tools(FakeDesktop(),vision=Vision(),model=object())
+    tools._ensure_vision=lambda:None; tools._vision_model=lambda *args:SimpleNamespace(model='qwen3')
+    tools.targets['previous']=Target('previous','제출하기','Button',(546,255,612,281))
+    context={'window':{'hwnd':1},'target_id':'previous'}
+    tools.warm(context)
+    assert calls[-1]==('cache',(450,159,708,377))
+    assert tools.run('look',{'question':'링크가 보이나요'},context)['ok']
+    assert calls[-2:]==[('cache',None),('ask',None)]
+    assert context['target_id']=='previous'
+    context['region']={'hwnd':1,'rect':[20,30,80,90],'set_at':tools.clock()}
+    assert tools.run('look',{'question':'선택한 곳 설명'},context)['ok']
+    assert calls[-2:]==[('cache',(20,30,80,90)),('ask',(20,30,80,90))]
+    tools.close()
+
+
+def test_selection_context_clears_after_successful_retarget_or_escape():
+    from cueglide.hud.tools import selection_overwrite
+    for name,args in [('click',{'target_id':'other'}),('find',{'query':'입력'}),('press_keys',{'keys':'escape'})]:
+        desktop=FakeDesktop(); desktop.input_is_empty=lambda hwnd,target=None:False
+        tools=Tools(desktop)
+        target=Target('name','이름 입력','Edit',(0,0,100,30)); other=Target('other','다른 입력','Edit',(0,40,100,70))
+        tools.targets={'name':target,'other':other}; desktop.snapshot=lambda hwnd:[target,other]
+        context={'window':{'hwnd':1},'target_id':'name','target':{'name':'이름 입력','role':'Edit'}}
+        assert tools.run('press_keys',{'keys':'ctrl+a'},context)['ok']
+        assert tools.high_risk('type_text',{'text':'새 값'},context)
+        assert not selection_overwrite({'target_id':'other'},context)
+        assert tools.run(name,args,context)['ok']
+        assert '_selection' not in context
+        assert not tools.high_risk('type_text',{'text':'새 값'},context)
+
+
+def test_failed_retarget_cannot_clear_selection_overwrite_guard():
+    desktop=FakeDesktop(); tools=Tools(desktop)
+    tools.targets['name']=Target('name','이름 입력','Edit',(0,0,100,30))
+    context={'window':{'hwnd':1},'target_id':'name'}
+    assert tools.run('press_keys',{'keys':'ctrl+a'},context)['ok']
+    assert not tools.run('click',{'target_id':'missing'},context)['ok']
+    assert tools.high_risk('type_text',{'text':'새 값'},context)
+
+
+def test_native_empty_probe_returns_boolean_without_exposing_contents(monkeypatch):
+    import sys
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from cueglide.hud.tools import Desktop
+    monkeypatch.setitem(sys.modules,'uiautomation',SimpleNamespace(UIAutomationInitializerInThread=nullcontext))
+    desktop=Desktop(); pattern=SimpleNamespace(Value='홍길동')
+    node=SimpleNamespace(GetValuePattern=lambda:pattern)
+    monkeypatch.setattr(desktop,'_checked_focus',lambda *args,**kwargs:(node,(1,)))
+    assert desktop.input_is_empty(1) is False
+    pattern.Value=''; assert desktop.input_is_empty(1) is True
+    pattern.Value=None; assert desktop.input_is_empty(1) is None
+
+
+def test_normalized_risk_tokens_card_fields_and_cross_turn_paste():
+    from cueglide.hud.tools import classify
+    for label in ('제\u200b출','결\u202e제','ＳＵＢＭＩＴ','checkout','upload','remove'):
+        assert classify({'name':'click','args':{}},{'target':{'name':label}})=='sensitive'
+    assert classify({'name':'click','args':{}},{'target':{'name':'Sender'}})!='sensitive'
+    for label in ('카드','card number','CVC','유효기간'):
+        assert classify({'name':'type_text','args':{'text':'123'}},{'target':{'name':label}})=='sensitive'
+    tools=Tools(FakeDesktop()); context={'window':{'hwnd':1},'target_id':'a'}
+    assert tools.run('press_keys',{'keys':'ctrl+v'},context)['ok']
+    context['_typed_this_turn']=False
+    assert tools.high_risk('press_keys',{'keys':'enter'},context)
+    context['target_id']='other'
+    assert not tools.high_risk('press_keys',{'keys':'enter'},context)
+
+
+def test_wait_for_uia_and_document_staleness():
+    desktop=FakeDesktop(); version=['url','title',(1,)]
+    desktop.document_state=lambda hwnd:tuple(version)
+    tools=Tools(desktop); context={'window':{'hwnd':1}}
+    result=tools.run('wait_for',{'query':'주소창','timeout_s':0},context)
+    assert result['ok'] and context['target_id']=='a'
+    version[0]='new-url'
+    result=tools.run('click',{},context)
+    assert not result['ok'] and result['key'] in ('server.error.stale_target','server.error.verification_changed')
+    assert not tools.run('wait_for',{'query':'주소창','timeout_s':11},context)['ok']
+
+
+def test_live_form_query_aliases_and_select_option():
+    from cueglide.hud.tools import field_matches
+    targets=[Target('name','이름 입력','Edit',(0,0,10,10)),Target('region','지역','ComboBox',(0,20,10,30)),Target('terms','약관','CheckBox',(0,40,10,50)),Target('password','비밀번호','Edit',(0,60,10,70))]
+    aliases={'region':['선택','서울']}
+    for query,key in [('이름 입력창','name'),('지역 선택 드롭다운','region'),('약관지역 드롭다운 선택','region'),('약관지역 드롭다운','region'),('선택','region'),('서울','region'),('비밀번호 입력 칸','password')]:
+        assert field_matches(query,targets,aliases)[0].key==key
+    desktop=FakeDesktop(); desktop.snapshot=lambda hwnd:targets; desktop.target_aliases=aliases
+    desktop.select_option=lambda hwnd,target,option:{'selected':option}
+    tools=Tools(desktop); context={'window':{'hwnd':1}}
+    result=tools.run('find',{'query':'서울'},context)
+    assert result['ok'] and 'select_option' in result['data'][0]['hint']
+    assert tools.run('select_option',{'target_id':'region','option':'서울'},context)['ok']
+    assert not tools.high_risk('select_option',{'option':'서울'},context)
+    assert tools.high_risk('select_option',{'option':'결제'},context)
+    started=__import__('time').monotonic()
+    result=tools.run('wait_for',{'query':'totally absent','timeout_s':10},context)
+    assert __import__('time').monotonic()-started<1 and len(result['candidates'])==3
+
+
+def test_native_combo_selection_verifies_readback(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    from contextlib import nullcontext
+    import pytest
+    from cueglide import windows
+    from cueglide.hud.tools import Desktop,DesktopError
+    value=SimpleNamespace(Value='선택'); selected=[]
+    item=SimpleNamespace(Name='서울',ControlTypeName='ListItemControl',GetChildren=lambda:[],GetSelectionItemPattern=lambda:SimpleNamespace(Select=lambda:(selected.append(True),setattr(value,'Value','서울'))))
+    combo=SimpleNamespace(Name='지역',ControlTypeName='ComboBoxControl',GetChildren=lambda:[item],GetExpandCollapsePattern=lambda:SimpleNamespace(Expand=lambda:None),GetValuePattern=lambda:value)
+    target=Target('region','지역','ComboBox',(0,0,10,10))
+    monkeypatch.setattr(windows,'_window',lambda hwnd:None)
+    monkeypatch.setattr(windows,'_target',lambda node,*args,**kwargs:target if node is combo else None)
+    monkeypatch.setitem(sys.modules,'uiautomation',SimpleNamespace(UIAutomationInitializerInThread=nullcontext,ControlFromHandle=lambda hwnd:combo))
+    desktop=Desktop(); desktop.cancel_event=None
+    monkeypatch.setattr(desktop,'_ensure_input_window',lambda hwnd:None)
+    monkeypatch.setattr(desktop,'_foreground_belongs',lambda hwnd:True)
+    monkeypatch.setattr(windows,'select_option',lambda hwnd,target,option,**kwargs:(selected.append(True) or {'selected':option}),raising=False)
+    assert desktop.select_option(1,target,'서울')=={'selected':'서울'} and selected
+    monkeypatch.setattr(windows,'select_option',lambda *args,**kwargs:{'selected':'선택'})
+    with pytest.raises(DesktopError): desktop.select_option(1,target,'서울')
+
+
+def test_review_risk_stems_and_secret_labels():
+    from cueglide.hud.tools import classify,secret_text
+    for name in ('Confirm payment','Place order','Withdraw','보내기','지우기','제거','출금','발송'):
+        assert classify({'name':'click','args':{}},{'target':{'name':name}})=='sensitive'
+    for name in ('CVV','CVC','보안코드','인증번호','OTP','PIN','비밀번호','password','passcode','주민등록번호','주민번호','계좌번호','account number'):
+        assert secret_text('123',{'name':name})
+    for value in ('4111.1111.1111.1111','4111/1111/1111/1111','４１１１-１１１１-１１１１-１１１１'):
+        assert secret_text(value)
+
+
+def test_unmatched_explicit_window_never_falls_back_and_empty_can():
+    desktop=FakeDesktop(); tools=Tools(desktop); context={'window':desktop.list_windows()[0]}
+    before=dict(context['window'])
+    result=tools.run('find',{'query':'주소창','window':'가입 폼'},context)
+    assert not result['ok'] and result['key']=='server.error.window_query' and context['window']==before
+    assert tools._resolve_window('',{})==before
+
+
+def test_navigation_risk_classes_and_invalid_classifier_input():
+    from cueglide.hud.tools import classify,navigation_url
+    assert classify(None)=='sensitive'
+    for url in ('file:///tmp/a','javascript:alert(1)','data:text/plain,test','chrome://settings','edge://settings','about:config','https://127.0.0.1','https://xn--test.example','https://user:pass@example.com'):
+        assert classify({'name':'navigate','args':{'url':url}})=='sensitive'
+    assert navigation_url('지메일')==('https://mail.google.com','mail.google.com',False)
+    assert not navigation_url('about:blank')[2]
+    assert classify({'name':'navigate','args':{'url':'https://example.com'}},{'window':{'hwnd':1},'_visited_sites':[[1,'example.com']]})=='permitted'
+
+
+def test_adversarial_bidi_payee_system_keys_and_unverified_shell_enter():
+    from cueglide.hud.tools import classify
+    for name in ('\u202e제삭','삭\u200b제','\u2066삭제\u2069'):
+        assert classify({'name':'click','args':{}},{'target':{'name':name,'role':'Button'}})=='sensitive'
+    assert classify({'name':'click','args':{}},{'target':{'name':'Payee nickname','role':'Edit'}})=='permitted'
+    for keys in ('win+x','ctrl+shift+esc','lwin+r','rwin+r'):
+        assert classify({'name':'press_keys','args':{'keys':keys}})=='sensitive'
+    for app in ('explorer','cmd.exe','powershell.exe','windowsterminal.exe'):
+        assert classify({'name':'press_keys','args':{'keys':'enter'}},{'window':{'hwnd':1,'app':app}})=='sensitive'
+    assert classify({'name':'press_keys','args':{'keys':'enter'}},{'window':{'hwnd':1,'app':'chrome'}})=='unpermitted'

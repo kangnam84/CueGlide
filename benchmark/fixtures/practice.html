@@ -1,0 +1,9 @@
+<!doctype html><html lang="ko"><head><meta charset="utf-8"><title>도깨비 연습 페이지</title></head>
+<body style="font:20px sans-serif;padding:40px">
+<h1>도깨비 연습 페이지</h1>
+<label for="name">이름</label> <input id="name" aria-label="이름 입력" style="font-size:20px;width:420px">
+<button id="send" onclick="document.getElementById('out').textContent='결과: '+document.getElementById('name').value">제출하기</button>
+<p id="out" role="status">결과: 없음</p>
+<a href="#second" onclick="document.getElementById('out').textContent='링크 눌림'">두번째 링크</a>
+<p><button id="dlg" onclick="setTimeout(()=>alert('도깨비 테스트 대화상자'),300)">대화상자 열기</button></p>
+<p role="status" aria-label="사건 기록" id="fixture-events">[]</p><script>(()=>{const log=[];for(const kind of ['click','keydown'])document.addEventListener(kind,e=>{const t=e.target;log.push({event:kind,target:t.id||t.getAttribute('aria-label')||t.tagName,key:kind==='keydown'?(t.type==='password'?'[redacted]':e.key):null});document.getElementById('fixture-events').textContent=JSON.stringify(log);},true)})();</script></body></html>

@@ -1,0 +1,6 @@
+{
+  "seed": 101,
+  "chain": ["P1", "S13"],
+  "failure_code": "STALE_TARGET",
+  "minimality": "not_minimized"
+}

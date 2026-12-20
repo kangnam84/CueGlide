@@ -1,0 +1,18 @@
+{
+  "audit_retention_days": 365,
+  "sessions_retention_days": 365,
+  "endpoints": [
+    {
+      "id": "example-server",
+      "name": "Example server",
+      "kind": "openai",
+      "base_url": "https://vllm.example.invalid/v1",
+      "vision": false,
+      "enabled": true
+    }
+  ],
+  "trusted_vision_hosts": [
+    "vllm.example.invalid",
+    "vision.example.invalid"
+  ]
+}

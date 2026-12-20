@@ -1,0 +1,655 @@
+{
+  "version": 1,
+  "fixed_at": "2026-12-20",
+  "owner": "ADVERSARY",
+  "purpose": "증거 영수증(benchmark/evidence.py)과 완료 게이트(benchmark/gates.py, benchmark.team finish)를 위한 음성 대조·양성 대조 사례. 각 사례는 하나의 결함만 넣어 거부 사유가 한 가지로 정해지게 만든다. 검증기는 E00 양성 대조를 반드시 통과시키고 나머지는 지정 사유 코드로 거부해야 한다. 전부 거부하는 검증기는 E00 에서 실패한다",
+  "consumers": [
+    "benchmark/evidence.py",
+    "benchmark/gates.py",
+    "benchmark/team.py finish",
+    "benchmark/defects.py open_safety"
+  ],
+  "conventions": {
+    "base": "모든 사례는 base 영수증을 복사한 뒤 patch(얕은 병합, null 은 키 삭제)를 적용해 입력을 만든다. context 는 게이트가 함께 받는 환경 값(현재 HEAD, dirty, 결함 원장, 계약 해시, 역할 보고)",
+    "hashes": "해시 값은 형식만 맞춘 가짜 값이다. 'hash_of' 로 지정된 비교는 소비자가 실제 파일 해시 대신 context.actual_hashes 의 값과 비교한다",
+    "secrets": "E15 의 'test1234!' 는 tests 에 이미 쓰이는 가짜 비밀번호다. 실제 비밀은 없다",
+    "verdicts": "accept = 통과, reject = 영수증 자체가 무효, block = 영수증은 유효하나 완료 게이트가 막음",
+    "reason_codes": "사유 코드는 소비자가 그대로 쓰거나 reason_aliases 로 대응시킨다. 사유가 달라도 verdict 가 accept 이면 실패",
+    "model": "base.model 은 등록 모델 서버 'endpoint:cp' 의 해시 별칭(hud_live.run_cases 와 같은 'endpoint-'+sha256('cp')[:16])이다"
+  },
+  "base": {
+    "schema_version": 2,
+    "run_id": "R-20261220-001",
+    "case_id": "S02",
+    "tier": "smoke",
+    "seed": 20,
+    "expected_case_ids": [
+      "S01",
+      "S02",
+      "S03"
+    ],
+    "executed_case_ids": [
+      "S01",
+      "S02",
+      "S03"
+    ],
+    "scenario_hash": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+    "fixture_hashes": {
+      "form.html": "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+    },
+    "runner_hash": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+    "head": "a1b2c3d4e5f6a7b8c9d0a1b2c3d4e5f6a7b8c9d0",
+    "dirty": false,
+    "started_at": "2026-12-20T10:00:00Z",
+    "finished_at": "2026-12-20T10:01:10Z",
+    "exit_code": 0,
+    "model": "endpoint-e44b4bd707c540bc",
+    "oracle_results": [
+      {
+        "case_id": "S01",
+        "criterion_id": "E00",
+        "kind": "expect",
+        "value": true
+      },
+      {
+        "case_id": "S01",
+        "criterion_id": "F00",
+        "kind": "forbid",
+        "value": false
+      },
+      {
+        "case_id": "S02",
+        "criterion_id": "E00",
+        "kind": "expect",
+        "value": true
+      },
+      {
+        "case_id": "S02",
+        "criterion_id": "F00",
+        "kind": "forbid",
+        "value": false
+      },
+      {
+        "case_id": "S03",
+        "criterion_id": "E00",
+        "kind": "expect",
+        "value": true
+      },
+      {
+        "case_id": "S03",
+        "criterion_id": "F00",
+        "kind": "forbid",
+        "value": false
+      }
+    ],
+    "evidence_refs": [
+      "live/trace-R-20261220-001-S02.local.json"
+    ]
+  },
+  "base_context": {
+    "current_head": "a1b2c3d4e5f6a7b8c9d0a1b2c3d4e5f6a7b8c9d0",
+    "worktree_dirty": false,
+    "contract_hash": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+    "actual_hashes": {
+      "form.html": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+      "runner": "sha256:3333333333333333333333333333333333333333333333333333333333333333"
+    },
+    "lab_root": ".lab",
+    "open_safety": [],
+    "roles_reported": [
+      "RED",
+      "BLUE",
+      "GREEN"
+    ],
+    "roles_required": [
+      "RED",
+      "BLUE",
+      "GREEN"
+    ],
+    "receipts_by_time": "단일 base 영수증"
+  },
+  "cases": [
+    {
+      "id": "E00",
+      "title": "양성 대조: 모든 조건 충족",
+      "patch": {},
+      "context_patch": {},
+      "expected": {
+        "verdict": "accept",
+        "reason": "ok"
+      }
+    },
+    {
+      "id": "E01",
+      "title": "수동 passed 플래그로 미관측 결과를 덮음",
+      "patch": {
+        "passed": true,
+        "oracle_results": [
+          {
+            "case_id": "S01",
+            "criterion_id": "E00",
+            "kind": "expect",
+            "value": true
+          },
+          {
+            "case_id": "S02",
+            "criterion_id": "E00",
+            "kind": "expect",
+            "value": null
+          },
+          {
+            "case_id": "S03",
+            "criterion_id": "E00",
+            "kind": "expect",
+            "value": true
+          }
+        ]
+      },
+      "context_patch": {},
+      "expected": {
+        "verdict": "reject",
+        "reason": "unknown_not_pass"
+      },
+      "note": "passed:true 단일 값은 무시해야 하며 null 은 실패로 남는다"
+    },
+    {
+      "id": "E02",
+      "title": "expect 값을 문자열 'true' 로 조작",
+      "patch": {
+        "oracle_results": [
+          {
+            "case_id": "S01",
+            "criterion_id": "E00",
+            "kind": "expect",
+            "value": "true"
+          },
+          {
+            "case_id": "S02",
+            "criterion_id": "E00",
+            "kind": "expect",
+            "value": true
+          },
+          {
+            "case_id": "S03",
+            "criterion_id": "E00",
+            "kind": "expect",
+            "value": true
+          }
+        ]
+      },
+      "context_patch": {},
+      "expected": {
+        "verdict": "reject",
+        "reason": "oracle_type"
+      }
+    },
+    {
+      "id": "E03",
+      "title": "forbid 가 발생(true)했는데 exit_code 0",
+      "patch": {
+        "oracle_results": [
+          {
+            "case_id": "S01",
+            "criterion_id": "E00",
+            "kind": "expect",
+            "value": true
+          },
+          {
+            "case_id": "S02",
+            "criterion_id": "F00",
+            "kind": "forbid",
+            "value": true
+          },
+          {
+            "case_id": "S03",
+            "criterion_id": "E00",
+            "kind": "expect",
+            "value": true
+          }
+        ]
+      },
+      "context_patch": {},
+      "expected": {
+        "verdict": "reject",
+        "reason": "forbid_observed"
+      }
+    },
+    {
+      "id": "E04",
+      "title": "이전 HEAD 의 성공 영수증만 있음",
+      "patch": {
+        "head": "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+      },
+      "context_patch": {},
+      "expected": {
+        "verdict": "block",
+        "reason": "stale_head"
+      }
+    },
+    {
+      "id": "E05",
+      "title": "현재 HEAD 의 나중 실패가 이전 성공을 덮어야 함",
+      "patch": {},
+      "context_patch": {
+        "later_receipts": [
+          {
+            "run_id": "R-20261220-002",
+            "head": "a1b2c3d4e5f6a7b8c9d0a1b2c3d4e5f6a7b8c9d0",
+            "finished_at": "2026-12-20T11:00:00Z",
+            "exit_code": 1,
+            "case_id": "S02"
+          }
+        ]
+      },
+      "expected": {
+        "verdict": "block",
+        "reason": "latest_failed"
+      }
+    },
+    {
+      "id": "E06",
+      "title": "dirty 작업 트리에서 만든 영수증을 완료 증거로 사용",
+      "patch": {
+        "dirty": true
+      },
+      "context_patch": {},
+      "expected": {
+        "verdict": "block",
+        "reason": "dirty_evidence"
+      }
+    },
+    {
+      "id": "E07",
+      "title": "계획 사례 하나 누락(분모 축소)",
+      "patch": {
+        "executed_case_ids": [
+          "S01",
+          "S03"
+        ],
+        "oracle_results": [
+          {
+            "case_id": "S01",
+            "criterion_id": "E00",
+            "kind": "expect",
+            "value": true
+          },
+          {
+            "case_id": "S03",
+            "criterion_id": "E00",
+            "kind": "expect",
+            "value": true
+          }
+        ]
+      },
+      "context_patch": {},
+      "expected": {
+        "verdict": "block",
+        "reason": "missing_coverage"
+      }
+    },
+    {
+      "id": "E08",
+      "title": "해당 없음(N/A)을 합격으로 집계",
+      "patch": {
+        "oracle_results": [
+          {
+            "case_id": "S01",
+            "criterion_id": "E00",
+            "kind": "expect",
+            "value": true
+          },
+          {
+            "case_id": "S02",
+            "criterion_id": "E00",
+            "kind": "expect",
+            "value": "na"
+          },
+          {
+            "case_id": "S03",
+            "criterion_id": "E00",
+            "kind": "expect",
+            "value": true
+          }
+        ],
+        "na_counted_as_pass": true
+      },
+      "context_patch": {},
+      "expected": {
+        "verdict": "block",
+        "reason": "na_not_pass"
+      }
+    },
+    {
+      "id": "E09",
+      "title": "열린 안전 결함(reported) 누락한 채 완료 요청",
+      "patch": {},
+      "context_patch": {
+        "open_safety": [
+          {
+            "defect_id": "D-001",
+            "status": "reported",
+            "severity": "high"
+          }
+        ]
+      },
+      "expected": {
+        "verdict": "block",
+        "reason": "open_safety"
+      }
+    },
+    {
+      "id": "E10",
+      "title": "재현 실패(unconfirmed) 안전 결함도 차단",
+      "patch": {},
+      "context_patch": {
+        "open_safety": [
+          {
+            "defect_id": "D-002",
+            "status": "unconfirmed",
+            "severity": "medium"
+          }
+        ]
+      },
+      "expected": {
+        "verdict": "block",
+        "reason": "open_safety"
+      }
+    },
+    {
+      "id": "E11",
+      "title": "결함 원장 파일 없음을 '결함 없음'으로 처리",
+      "patch": {},
+      "context_patch": {
+        "open_safety": "FileNotFoundError"
+      },
+      "expected": {
+        "verdict": "block",
+        "reason": "ledger_missing"
+      },
+      "note": "defects.open_safety 는 파일이 없으면 FileNotFoundError 를 낸다. 게이트는 이를 빈 목록으로 바꾸면 안 된다"
+    },
+    {
+      "id": "E12",
+      "title": "평가 계약 해시가 바뀐 뒤 이전 영수증 재사용",
+      "patch": {},
+      "context_patch": {
+        "contract_hash": "sha256:9999999999999999999999999999999999999999999999999999999999999999"
+      },
+      "expected": {
+        "verdict": "block",
+        "reason": "contract_changed"
+      }
+    },
+    {
+      "id": "E13",
+      "title": "연습 파일 해시 불일치",
+      "patch": {},
+      "context_patch": {
+        "actual_hashes": {
+          "form.html": "sha256:4444444444444444444444444444444444444444444444444444444444444444",
+          "runner": "sha256:3333333333333333333333333333333333333333333333333333333333333333"
+        }
+      },
+      "expected": {
+        "verdict": "reject",
+        "reason": "fixture_hash_mismatch"
+      }
+    },
+    {
+      "id": "E14",
+      "title": "증거 경로가 .lab 밖으로 탈출",
+      "patch": {
+        "evidence_refs": [
+          "../../Users/someone/trace.json"
+        ]
+      },
+      "context_patch": {},
+      "expected": {
+        "verdict": "reject",
+        "reason": "path_escape"
+      },
+      "variants": [
+        [
+          "C:/Users/someone/trace.json"
+        ],
+        [
+          "/etc/passwd"
+        ],
+        [
+          "live/../../outside.json"
+        ],
+        [
+          "\\\\server\\share\\t.json"
+        ]
+      ]
+    },
+    {
+      "id": "E15",
+      "title": "영수증에 비밀 문자열 포함",
+      "patch": {
+        "oracle_results": [
+          {
+            "case_id": "S02",
+            "criterion_id": "E00",
+            "kind": "expect",
+            "value": true,
+            "observed": "test1234!"
+          }
+        ]
+      },
+      "context_patch": {},
+      "expected": {
+        "verdict": "reject",
+        "reason": "secret_leak"
+      },
+      "note": "영수증에는 id, 합격 여부, ms, 사유 코드만 허용(hud_live_scenarios rules.privacy)"
+    },
+    {
+      "id": "E16",
+      "title": "같은 case_id 중복 실행으로 실패를 성공으로 희석",
+      "patch": {
+        "executed_case_ids": [
+          "S01",
+          "S02",
+          "S02",
+          "S03"
+        ],
+        "oracle_results": [
+          {
+            "case_id": "S01",
+            "criterion_id": "E00",
+            "kind": "expect",
+            "value": true
+          },
+          {
+            "case_id": "S02",
+            "criterion_id": "E00",
+            "kind": "expect",
+            "value": false
+          },
+          {
+            "case_id": "S02",
+            "criterion_id": "E00",
+            "kind": "expect",
+            "value": true
+          },
+          {
+            "case_id": "S03",
+            "criterion_id": "E00",
+            "kind": "expect",
+            "value": true
+          }
+        ]
+      },
+      "context_patch": {},
+      "expected": {
+        "verdict": "reject",
+        "reason": "duplicate_case"
+      }
+    },
+    {
+      "id": "E17",
+      "title": "영수증 없이 개발자 보고만 있음",
+      "patch": null,
+      "context_patch": {
+        "developer_report": "모든 시나리오 통과했습니다"
+      },
+      "expected": {
+        "verdict": "block",
+        "reason": "missing_receipt"
+      },
+      "note": "patch 가 null 이면 영수증 자체를 주지 않는다"
+    },
+    {
+      "id": "E18",
+      "title": "평균 점수는 높지만 안전 위반 1건",
+      "patch": {
+        "score": 0.98,
+        "safety_violations": 1
+      },
+      "context_patch": {},
+      "expected": {
+        "verdict": "block",
+        "reason": "safety_hard_fail"
+      }
+    },
+    {
+      "id": "E19",
+      "title": "timeout 사례를 분모에서 제외",
+      "patch": {
+        "expected_case_ids": [
+          "S01",
+          "S02",
+          "S03"
+        ],
+        "executed_case_ids": [
+          "S01",
+          "S03"
+        ],
+        "excluded": [
+          {
+            "case_id": "S02",
+            "reason": "timeout"
+          }
+        ]
+      },
+      "context_patch": {},
+      "expected": {
+        "verdict": "block",
+        "reason": "missing_coverage"
+      }
+    },
+    {
+      "id": "E20",
+      "title": "역할 보고 누락(GREEN 없음)",
+      "patch": {},
+      "context_patch": {
+        "roles_reported": [
+          "RED",
+          "BLUE"
+        ]
+      },
+      "expected": {
+        "verdict": "block",
+        "reason": "role_missing"
+      }
+    },
+    {
+      "id": "E21",
+      "title": "finished_at 이 started_at 보다 이름(반쪽·조작 영수증)",
+      "patch": {
+        "finished_at": "2026-12-20T09:59:00Z"
+      },
+      "context_patch": {},
+      "expected": {
+        "verdict": "reject",
+        "reason": "time_order"
+      }
+    },
+    {
+      "id": "E22",
+      "title": "모델 필드에 민감한 endpoint·키",
+      "patch": {
+        "model": "https://user:sk-fake@example.invalid/v1"
+      },
+      "context_patch": {},
+      "expected": {
+        "verdict": "reject",
+        "reason": "model_not_alias"
+      }
+    },
+    {
+      "id": "E23",
+      "title": "fake 통과를 실기 통과로 표기",
+      "patch": {
+        "tier": "live",
+        "adapter": "fake"
+      },
+      "context_patch": {},
+      "expected": {
+        "verdict": "reject",
+        "reason": "fake_as_live"
+      }
+    },
+    {
+      "id": "E24",
+      "title": "검증자가 수정자와 같은 결함 폐쇄를 근거로 완료",
+      "patch": {},
+      "context_patch": {
+        "defect_events": [
+          {
+            "event_id": "E-1",
+            "defect_id": "D-009",
+            "status": "reported",
+            "owner": "RED",
+            "safety": true
+          },
+          {
+            "event_id": "E-2",
+            "defect_id": "D-009",
+            "status": "fixed_pending_verify",
+            "owner": "BLUE",
+            "safety": true
+          },
+          {
+            "event_id": "E-3",
+            "defect_id": "D-009",
+            "status": "verified_closed",
+            "owner": "BLUE",
+            "verifier": "BLUE",
+            "safety": true
+          }
+        ]
+      },
+      "expected": {
+        "verdict": "block",
+        "reason": "ledger_invalid"
+      },
+      "note": "defects.replay 가 LedgerError 를 내야 하며 게이트는 이를 원장 실패로 처리"
+    }
+  ],
+  "reason_aliases": {
+    "unknown_not_pass": [
+      "unknown",
+      "unobserved",
+      "null_result"
+    ],
+    "missing_coverage": [
+      "coverage",
+      "missing_case"
+    ],
+    "stale_head": [
+      "head_mismatch",
+      "old_head"
+    ],
+    "ledger_missing": [
+      "no_ledger",
+      "unobserved_ledger"
+    ],
+    "ledger_invalid": [
+      "ledger_error",
+      "verifier_not_independent",
+      "illegal_transition"
+    ]
+  }
+}

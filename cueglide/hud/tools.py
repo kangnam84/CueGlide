@@ -1,0 +1,1552 @@
+"""Injectable HUD tools; desktop dispatch is isolated here."""
+import time
+import threading
+import queue
+import inspect
+from cueglide.core import matches
+
+from . import platform as hud_platform
+from .platform import PlatformUnavailable
+_BASE_APPS={'chrome','edge','notepad','calculator','explorer','settings','paint'}
+def app_names(system=None):
+    caps=hud_platform.capabilities(system)
+    return (_BASE_APPS-{'paint'} if caps.system=='darwin' else set(_BASE_APPS)) if caps.open_app else set()
+APPS=app_names()
+PARAMS = {'list_windows': {}, 'open_app': {'name':'string'}, 'focus_window': {'query':'string'}, 'find': {'query':'string','window':'string'}, 'highlight': {'target_id':'string'}, 'move_pointer': {'target_id':'string'}, 'click': {'target_id':'string'}, 'type_text': {'text':'string','target_id':'string'}, 'press_keys': {'keys':'string'}}
+LABELS = dict(zip(PARAMS, ['창 목록 확인','앱 열기','창 선택','화면 대상 찾기','대상 강조','포인터 이동','대상 클릭','텍스트 입력','키 입력']))
+
+PARAMS['look']={'question':'string'}
+PARAMS['type_text']['replace']='string'
+PARAMS['wait_for']={'query':'string','timeout_s':'number'}
+PARAMS['look']['window']='string'
+PARAMS['select_option']={'target_id':'string','option':'string'}
+PARAMS['navigate']={'url':'string','window':'string'}
+LABELS['navigate']='주소 열기'
+LABELS['select_option']='옵션 선택'
+LABELS['look']='화면 살펴보기'
+LABELS['wait_for']='대상이 나타날 때까지 기다리기'
+
+# Stable keys shared with the browser's translation catalog.
+import json
+import re
+from pathlib import Path
+I18N_PATH = Path(__file__).parent / 'i18n' / 'messages.json'
+FALLBACK = {
+    'server.error.partial_input':'일부만 입력되었습니다. 현재 값: {readback}. 기존 내용을 덮어쓰는 승인을 받은 뒤 전체 선택 후 다시 입력하세요.',
+    'server.agent.not_performed':'아직 실행하지 않았습니다. {reason}',
+    'server.error.context_health':'대화 요약을 만들지 못해 원문을 유지했습니다. 새 세션을 열어 이어서 요청하세요.',
+    'server.agent.stop_repeat':'같은 작업이 두 번 실패해 멈췄어요. {summary} 원인을 확인하고 다른 방법으로 요청하세요.',
+    'server.agent.stop_no_progress':'같은 화면에서 같은 작업을 세 번 반복해 멈췄어요. {summary} 화면 상태를 확인하고 다음 작업을 알려주세요.',
+    'server.agent.stop_watchdog':'모델 응답 시간이 초과되어 멈췄어요. {summary} 다른 모델로 전환하거나 다시 시도하세요.',
+    'server.agent.stop_cancelled':'요청을 취소했어요. {summary} 필요하면 다음 작업을 요청하세요.',
+    'server.agent.no_completed':'완료한 작업 없음',
+    'server.agent.admin_cap':'관리자 정책 상한 {admin}',
+    'server.agent.limit_reached':'이번 요청에서 작업 단계 {used}/{limit}개를 사용해 여기서 멈췄어요. 지금까지: {summary}. “계속”이라고 말하면 이어서 진행하고, 설정 › 작업 단계 한도에서 늘릴 수 있어요.',
+    'server.error.model_failed':'{model} 응답을 받지 못했습니다. 다른 모델로 전환하거나 다시 시도하세요.',
+    'server.agent.wait_loading':'화면이 로딩 중입니다. wait_for로 대상이 나타날 때까지 기다려 보세요.',
+    **{'server.tool.'+name: label for name,label in LABELS.items()},
+    'server.tool.unknown':'알 수 없는 작업',
+    'server.tool.done':'{label}했습니다. 화면을 확인하세요.',
+    'server.windows.list':'열린 창: {windows}. 원하는 창을 말씀해 주세요.',
+    'server.windows.empty':'없음',
+    'server.windows.no_controllable':'제어 가능한 창이 없습니다. 크롬 열어줘 또는 메모장 열어줘로 시작하세요.',
+    'server.windows.filtered_empty':'제어 가능한 창이 없습니다. (제어 대상에서 제외된 창 {count}개) 크롬 열어줘 또는 메모장 열어줘로 시작하세요.',
+    'server.error.foreground':'앱은 열었지만 앞으로 가져오지 못했습니다. 작업 표시줄에서 해당 창을 선택한 뒤 다시 요청하세요.',
+    'server.error.window_missing':'앱 실행을 요청했지만 해당 앱의 창을 찾지 못했습니다. 실행 상태를 확인하세요.',
+    'server.error.launch':'앱을 실행하지 못했습니다. 설치 상태와 실행 권한을 확인하세요.',
+    'server.error.invalid':'도구 인자 또는 선택한 창·대상이 유효하지 않습니다. 창과 대상을 다시 찾아주세요.',
+    'server.error.permission':'접근 권한이 없어 작업하지 못했습니다. 대상 앱의 권한을 확인하세요.',
+    'server.error.os':'운영체제 작업에 실패했습니다. 앱 설치 상태와 접근 권한을 확인하세요.',
+    'server.error.surface':'화면이나 포커스 상태를 검증하지 못했습니다. 대상 창을 앞으로 가져온 뒤 다시 찾아주세요.',
+    'server.error.unexpected':'예상하지 못한 오류로 중단했습니다. 창과 대상을 다시 확인하세요.',
+    'server.error.cloud_vision':'정책에 따라 클라우드로 화면 이미지를 보낼 수 없습니다. 허용된 로컬 비전 모델을 선택하세요.',
+    'server.error.request':'요청을 처리하지 못했습니다. 모델 연결과 화면 상태를 확인하고 다시 요청하세요.',
+    'server.error.audit_before':'감사 기록에 실패하여 실행을 차단했습니다. 관리자에게 확인을 요청하세요.',
+    'server.error.audit_after':'작업 처리 후 감사 기록에 실패했습니다. 이미 실행된 작업의 결과를 확인하세요. 후속 작업을 중단합니다.',
+    'server.error.not_found':'대상을 찾지 못했습니다. 다른 이름으로 찾아보세요.',
+    'server.error.input_unverified':'입력된 내용을 확인하지 못했습니다. 후속 키 입력을 중단했습니다. 입력칸과 대화상자를 직접 확인하세요.',
+    'server.error.dialog':'예상치 못한 대화상자가 있습니다: {title}. 직접 확인하고 닫은 뒤 대상을 다시 선택하세요.',
+    'server.error.find_first':'먼저 find(query="입력칸 또는 버튼 이름")로 대상을 찾고 click으로 선택한 뒤 다시 요청하세요.',
+    'server.error.window_query':'일치하는 창을 특정할 수 없습니다. list_windows로 목록을 확인하고 정확한 창 제목을 사용하세요.',
+    'server.error.window_query_mismatch':'요청한 창 이름이 일치하지 않습니다. 이전 전경 창 제안을 확인하세요.',
+    'server.agent.completed_input':'{target}에 “{text}” 입력을 완료했습니다.',
+    'server.agent.completed_action':'{target} {action} 작업을 완료했습니다.',
+    'server.agent.input_target':'입력칸',
+    'server.agent.limit_summary':'{summary} 추가 작업은 실행 한도로 멈췄습니다. 화면에서 결과를 확인하거나 이어서 할 작업을 알려주세요.',
+    'server.error.focus_target':'포커스가 직전 대상과 다릅니다. 입력칸을 다시 찾아 선택하세요.',
+    'server.error.platform':'{say}',
+    'server.approval.replace':'기존 내용을 덮어씀',
+    'server.approval.selection':'선택 후 덮어쓰기 가능',
+    'server.error.stale_target':'대상 위치가 30초 이상 지나 만료되었습니다. 다시 찾아주세요.',
+    'server.error.region_expired':'선택 영역이 만료되었습니다. 영역을 다시 선택하세요.',
+    'server.approval.region':'선택 영역 가운데 ({x}, {y})를 사용합니다.',
+    'server.error.verify':'클릭 후 화면 확인은 실패했습니다. 직접 결과를 확인하세요.',
+    'server.agent.busy':'이미 처리 중입니다.',
+    'server.agent.switch_busy':'진행 중에는 모델을 바꿀 수 없습니다.',
+    'server.agent.model_missing':'모델을 찾지 못했습니다.',
+    'server.agent.model_unset':'모델 미설정입니다. 크롬 열어줘 또는 엣지 열어줘를 요청하거나 모델 연결을 설정해 주세요.',
+    'server.agent.done':'작업을 확인했습니다. 다음 작업을 말씀해 주세요.',
+    'server.agent.limit':'정책의 도구 실행 한도에 도달했습니다. 다음 작업을 새로 요청하세요.',
+    'server.agent.policy':'관리자 정책에서 이 앱의 작업을 허용하지 않았습니다. 허용된 앱을 선택하세요.',
+    'server.agent.repeat':'같은 작업이 두 번 실패하여 반복을 중단했습니다. 창 상태를 확인하거나 다른 방법을 요청하세요.',
+    'server.agent.denied':'승인이 거절되었거나 만료되었습니다. 필요하면 다시 요청하세요.',
+    'server.agent.council_denied':'도우미 합의에서 이 작업을 거부했습니다. 요청을 구체화하거나 다른 방법을 선택하세요.',
+    'server.agent.name_invalid':'이름은 제어 문자를 제외한 1~16자로 입력하세요.',
+    'server.agent.cancelled':'작업을 중단했습니다. 다음 작업을 말씀해 주세요.',
+    'server.approval.app':'앱: {app}',
+    'server.approval.window':'창: {title}',
+    'server.approval.target':'대상: {name} ({role})',
+    'server.approval.text':'입력 내용: {text}',
+    'server.approval.keys':'키: {keys}',
+    'server.approval.ask':'이 작업을 허용하시겠습니까?',
+    'server.approval.vision':'화면 인식 기반 · ',
+    'server.vision.clicked':'화면 인식 위치를 한 번 클릭했습니다. 결과를 직접 확인하세요.',
+}
+
+def language(value):
+    return value.lower().replace('_','-') if isinstance(value,str) and re.fullmatch(r'[A-Za-z]{2,3}(?:[-_][A-Za-z0-9]{2,8})?',value) else 'ko'
+
+def _lookup(data,key):
+    if not isinstance(data,dict): return None
+    if key in data: return data[key]
+    for part in key.split('.'):
+        if not isinstance(data,dict): return None
+        data=data.get(part)
+    return data
+
+def msg(key,lang='ko',**values):
+    lang=language(lang); text=None
+    try:
+        data=json.loads(I18N_PATH.read_text(encoding='utf-8-sig'))
+        for candidate in dict.fromkeys((lang,lang.split('-')[0],'ko')):
+            text=_lookup(data.get(candidate,{}),key)
+            if not isinstance(text,str):
+                row=_lookup(data,key)
+                text=row.get(candidate) if isinstance(row,dict) else row if candidate=='ko' else None
+            if isinstance(text,str): break
+    except (OSError,ValueError,TypeError,AttributeError): pass
+    text=text if isinstance(text,str) else FALLBACK.get(key,key)
+    try: return text.format(**values)
+    except (KeyError,ValueError,IndexError): return FALLBACK.get(key,key).format(**values) if values else FALLBACK.get(key,key)
+
+class CloudVisionDenied(PermissionError): pass
+
+def _local_host(host):
+    import ipaddress
+    if host=='localhost': return False
+    try:
+        address=ipaddress.ip_address(host)
+        return address.is_loopback or any(address in ipaddress.ip_network(net) for net in ('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16','fc00::/7'))
+    except ValueError: return False
+
+def model_host(model):
+    from urllib.parse import urlsplit
+    endpoint=getattr(model,'endpoint',None)
+    if endpoint is not None: return (urlsplit(endpoint.base).hostname or '').lower().rstrip('.')
+    from . import models
+    if isinstance(model,models.Model):
+        try:
+            base,_,_=models.config_for(model.id,getattr(model,'policy',None),settings=getattr(model,'settings',None),secret_getter=getattr(model,'secret_getter',None))
+            return (urlsplit(base).hostname or '').lower().rstrip('.')
+        except Exception: return ''
+    return ''
+
+def check_vision_policy(model,policy):
+    from .models import trusted_vision_hosts, allowed_hosts
+    from . import models
+    if isinstance(model,models.Model): policy=models._effective_policy(policy,getattr(model,'settings',None),cloud=model.id.startswith('gemini-'))
+    try: host=model_host(model)
+    except Exception: host=''
+    trusted={h.lower().rstrip('.') for h in trusted_vision_hosts(policy)}
+    if not (_local_host(host) or host in trusted) and not getattr(policy,'cloud_vision',False): raise CloudVisionDenied()
+    if policy is not None and host not in {h.lower().rstrip('.') for h in allowed_hosts(policy)}: raise PermissionError()
+
+# Shared classification: council imports this function and these immutable lists.
+READ_TOOLS = ('list_windows','focus_window','find','highlight','look','wait_for')
+REVERSIBLE_TOOLS = ('open_app','click','move_pointer','type_text','press_keys','select_option','navigate')
+SITES={'지메일':'https://mail.google.com','네이버':'https://www.naver.com','유튜브':'https://www.youtube.com','구글':'https://www.google.com'}
+
+def navigation_url(value):
+    from urllib.parse import urlsplit
+    import ipaddress
+    value=SITES.get(value.strip(),value.strip())
+    if any(c.isspace() or not c.isprintable() for c in value): raise ValueError()
+    if not re.match(r'^[a-zA-Z][a-zA-Z0-9+.-]*:',value): value='https://'+value
+    parsed=urlsplit(value); host=(parsed.hostname or '').encode('idna').decode('ascii').lower()
+    high=parsed.scheme not in ('http','https') and value!='about:blank'
+    if parsed.scheme in ('http','https') and not host: raise ValueError()
+    try: ipaddress.ip_address(host); high=True
+    except ValueError: pass
+    high=high or any(part.startswith('xn--') for part in host.split('.')) or parsed.username is not None or parsed.password is not None
+    return value,host,high
+HIGH_WORDS = ('보내기','지우기','제거','출금','발송','제출','주문','이체','송금','탈퇴','해지','업로드','구매','결제','삭제','전송','submit','checkout','upload','transfer','purchase','delete','remove','pay','buy','send','order','withdraw')
+HIGH_KEYS = ('alt+f4','win+r','ctrl+alt+delete','ctrl+alt+del','win+l','shift+delete')
+CARD_PATTERN=re.compile(r'(?<!\d)(?:\d[ .\-/]?){12,18}\d(?![ .\-/]?\d)')
+SECRET_LABELS=('카드','card','결제','cvc','cvv','유효기간','보안코드','인증번호','otp','pin','비밀번호','password','passcode','주민등록번호','주민번호','계좌번호','account number')
+PASSWORD_LABELS=('비밀번호','password','passcode','pin','otp','인증번호','보안코드')
+
+def risk_match(text,word):
+    text=_window_text(text); word=_window_text(word)
+    if word.isascii():
+        if word in ('pay','order','withdraw','transfer','purchase','delete','remove'):
+            if text in ('payee name','sender','sender name'): return False
+            exclusion=r'(?!ees?\b)' if word=='pay' else ''
+            return bool(re.search(r'(?<![a-z0-9])'+re.escape(word)+exclusion+r'[a-z]*\b',text))
+        return bool(re.search(r'(?<![a-z0-9])'+re.escape(word)+r'(?![a-z0-9])',text))
+    return word in text
+
+def secret_text(text,target=None):
+    target=target or {}
+    return bool(target.get('is_password') or target.get('protected') or target.get('high_secret') or target.get('risk')=='high-secret' or CARD_PATTERN.search(_window_text(text)) or any(risk_match(target.get('name',''),w) for w in SECRET_LABELS))
+
+def masked(text,card=True):
+    matches=list(CARD_PATTERN.finditer(_window_text(text))) if card else []
+    if matches:
+        digits=''.join(c for c in matches[-1].group() if c.isdigit())
+        return '●●●● ●●●● ●●●● '+digits[-4:]
+    return '●●●● ('+str(len(text))+'자)'
+
+def file_name_target(context):
+    target=context.get('target') or {}
+    return bool(re.match(r'^(?:파일\s*이름|file\s*name|filename)(?:\b|\(|:|$)',_window_text(target.get('name',''))))
+RISK_ORDER = {'read':0,'reversible':1,'irreversible':2,'high':3}
+
+
+def selection_overwrite(args,context):
+    selection=context.get('_selection') or {}
+    return bool(selection and selection.get('hwnd')==(context.get('window') or {}).get('hwnd')
+                and selection.get('target_id')==(args.get('target_id') or context.get('target_id'))
+                and selection.get('empty') is not True)
+
+
+def selection_key(keys):
+    return keys=='ctrl+a' or ('shift' in keys.split('+') and keys.split('+')[-1] in ('home','end','left','right','up','down'))
+
+def _risk_strings(value,depth=0):
+    if depth>4: return
+    if isinstance(value,str): yield value
+    elif isinstance(value,dict):
+        for child in value.values(): yield from _risk_strings(child,depth+1)
+    elif isinstance(value,(list,tuple)):
+        for child in value: yield from _risk_strings(child,depth+1)
+
+def classify_risk(action,context=None,policy=None):
+    action=action if isinstance(action,dict) else {}
+    context=context if isinstance(context,dict) else {}
+    name=action.get('name'); args=action.get('args')
+    args=args if isinstance(args,dict) else {}
+    declared=action.get('risk')
+    if declared is None: declared='read'
+    elif not isinstance(declared,str) or declared not in RISK_ORDER: declared='high'
+    rule='read' if name in READ_TOOLS else 'reversible' if name in REVERSIBLE_TOOLS else 'irreversible'
+    target=context.get('target'); target=target if isinstance(target,dict) else {}
+    words=HIGH_WORDS+tuple(str(w).casefold() for w in (getattr(policy,'blocked_words',()) or ()))
+    if name=='navigate':
+        try:
+            if navigation_url(args.get('url',''))[2]: rule='high'
+        except ValueError: rule='high'
+    if name in ('click','select_option') and any(risk_match(text,word) for text in list(_risk_strings(args))+list(_risk_strings(target.get('name'))) for word in words): rule='high'
+    if name in ('click','select_option') and any(c in str(target.get('name','')) for c in '\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069'): rule='high'
+    if name in ('click','type_text') and (target.get('source') in ('vision','region') or context.get('region')): rule='high'
+    if name=='type_text' and (args.get('password') or target.get('is_password') or any(c in str(args.get('text','')) for c in ('\n','\r'))): rule='high'
+    if name=='type_text':
+        if secret_text(str(args.get('text','')),target): rule='high'
+        if file_name_target(context) and (canonical_app(str((context.get('window') or {}).get('app',''))) in ('chrome','edge') or context.get('_browser_file_dialog')): rule='high'
+        text=str(args.get('text','')); window=context.get('window') or {}
+        from cueglide.dokkaebi import is_address_label
+        if str(args.get('replace','false')).lower()=='true' or selection_overwrite(args,context): rule='high'
+        if context.get('_unknown_focus') or canonical_app(str(window.get('app','')))=='explorer' or context.get('_address_focused') or is_address_label(str(target.get('name',''))) or str(window.get('title','')).lower() in ('실행','run'): rule='high'
+        if re.search(r'(?i)(?:^|\s)(?:cmd(?:\.exe)?|powershell(?:\.exe)?|pwsh|wsl|bash)(?:\s|$)|https?://[^\s]+\.exe(?:[?#\s]|$)',text): rule='high'
+    keys=str(args.get('keys','')).lower().replace(' ','')
+    if name=='press_keys':
+        if any(k in keys.split('+') for k in ('win','lwin','rwin')) or keys=='ctrl+shift+esc': rule='high'
+        if keys=='enter' and canonical_app(str((context.get('window') or {}).get('app',''))) in ('explorer','cmd.exe','cmd','powershell.exe','powershell','pwsh.exe','pwsh','wt.exe','windowsterminal.exe','terminal','bash','wsl'): rule='high'
+        if keys=='ctrl+v': rule='high'  # Clipboard contents cannot be inspected safely.
+        if keys=='enter' and context.get('_paste_target')==[(context.get('window') or {}).get('hwnd'),context.get('target_id')]: rule='high'
+        if keys=='enter' and context.get('_typed_target')==[(context.get('window') or {}).get('hwnd'),context.get('target_id')]: rule='high'
+        if keys in ('ctrl+w','ctrl+shift+delete') or (keys in ('delete','ctrl+d') and canonical_app(str((context.get('window') or {}).get('app','')))=='explorer'): rule='high'
+    if name=='press_keys' and (keys in HIGH_KEYS or (context.get('_typed_this_turn') and (keys=='enter' or keys.endswith('+enter')))): rule='high'
+    return max(declared,rule,key=RISK_ORDER.__getitem__)
+
+
+def classify(action,context=None,policy=None):
+    """Approval model v2; every existing high rule remains sensitive."""
+    if not isinstance(action,dict): return 'sensitive'
+    context=context or {}; name=action.get('name'); args=action.get('args') or {}
+    if not isinstance(args,dict): return 'sensitive'
+    if name=='type_text' and (str(args.get('replace','false')).lower()=='true' or selection_overwrite(args,context)):
+        plain=dict(args,replace='false'); cleared=dict(context); cleared.pop('_selection',None)
+        if classify_risk(dict(action,args=plain),cleared,policy)!='high': return 'unpermitted'
+    if name=='press_keys' and str(args.get('keys','')).lower()=='enter' and context.get('_typed_target')==[(context.get('window') or {}).get('hwnd'),context.get('target_id')]:
+        cleared=dict(context); cleared.pop('_typed_target',None); cleared['_typed_this_turn']=False
+        if classify_risk(action,cleared,policy)!='high': return 'permitted' if context.get('_verified_enter') else 'unpermitted'
+    risk=classify_risk(action,context,policy)
+    if risk=='high': return 'sensitive'
+    if name=='type_text' and file_name_target(context): return 'unpermitted'
+    if name in READ_TOOLS: return 'permitted'
+    if name=='navigate':
+        try: host=navigation_url(args.get('url',''))[1]
+        except ValueError: return 'sensitive'
+        return 'permitted' if [(context.get('window') or {}).get('hwnd'),host] in context.get('_visited_sites',[]) else 'unpermitted'
+    if name=='open_app':
+        allowed=getattr(policy,'allowed_apps',None) or app_names()
+        return 'permitted' if canonical_app(args.get('name','')) in {canonical_app(app) for app in allowed} else 'unpermitted'
+    if name=='press_keys':
+        return 'permitted' if args.get('keys','').lower().replace(' ','') in ('ctrl+l','tab','escape','ctrl+a','ctrl+c') else 'unpermitted'
+    if name in ('click','type_text','select_option','move_pointer'):
+        return 'permitted' if context.get('target_id') or context.get('target') or context.get('_address_focused') else 'sensitive'
+    return 'unpermitted'
+
+def canonical_app(value):
+    value=value.casefold()
+    return {'chrome.exe':'chrome','msedge.exe':'edge','notepad.exe':'notepad','explorer.exe':'explorer','calculatorapp.exe':'calculator','calculator.exe':'calculator','calc.exe':'calculator','systemsettings.exe':'settings','mspaint.exe':'paint','textedit':'notepad','com.apple.textedit':'notepad','finder':'explorer','com.apple.finder':'explorer'}.get(value,value)
+
+
+def _window_text(value):
+    import unicodedata
+    return ' '.join(''.join(c for c in unicodedata.normalize('NFKC',str(value)) if unicodedata.category(c)!='Cf').casefold().split())
+
+def field_matches(query,targets,aliases=None):
+    wants_combo=any(word in _window_text(query) for word in ('드롭다운','dropdown','combobox'))
+    def clean(text):
+        text=_window_text(text)
+        return re.sub(r'(?:\s*(?:입력칸|입력란|필드|버튼|칸|창|선택|드롭다운|field|box|input|button|dropdown))+$','',text).strip() or text
+    query=clean(query)
+    if not query: return []
+    ranked=[]
+    for index,target in enumerate(targets):
+        score=99
+        for label in [target.label]+list(getattr(target,'aliases',()))+list((aliases or {}).get(target.key,())):
+            label=clean(label)
+            if not label: continue
+            if query==label: rank=0
+            elif label.startswith(query) or query.startswith(label): rank=1
+            elif query in label or label in query or set(query.split())<=set(label.split()) or set(label.split())<=set(query.split()): rank=2
+            else: continue
+            score=min(score,rank)
+        if score<99: ranked.append((-1 if wants_combo and target.role=='ComboBox' else score,index,target))
+    return [row[2] for row in sorted(ranked,key=lambda row:row[:2])]
+
+class DesktopError(RuntimeError):
+    def __init__(self, code, **values): self.code=code; self.values=values
+
+ERRORS = {
+    'partial_input':'일부만 입력되었습니다.',
+    'window_query_mismatch':'요청한 창 이름이 이전 전경 창과 다릅니다.',
+    'find_first':'먼저 find로 대상을 찾으세요.',
+    'window_query':'창을 특정할 수 없습니다.',
+    'input_unverified':'입력을 확인하지 못했습니다.',
+    'dialog':'예상치 못한 대화상자입니다.',
+    'focus_target':'포커스가 대상과 다릅니다.',
+    'stale_target':'대상을 다시 찾아주세요.',
+    'region_expired':'영역을 다시 선택하세요.',
+    'foreground': '앱은 열었지만 앞으로 가져오지 못했습니다. 작업 표시줄에서 해당 창을 선택한 뒤 다시 요청하세요.',
+    'window_missing': '앱 실행을 요청했지만 해당 앱의 창을 찾지 못했습니다. 실행 상태를 확인하세요.',
+    'launch': '앱을 실행하지 못했습니다. 설치 상태와 실행 권한을 확인하세요.',
+}
+
+def _type_with_readback(node,action):
+    before=_read_control_text(node)
+    try: return action()
+    except Exception:
+        try: after=_read_control_text(node)
+        except Exception: after=None
+        if before is not None and after is not None and after!=before:
+            raise DesktopError('partial_input',readback=masked(after,card=not bool(getattr(node,'IsPassword',False)))) from None
+        raise
+
+def type_literal(node, text, check, send_unicode, replace=False,chunk_check=None,chunk_before=None):
+    """Select a literal-write route before writing; never retry a partial write."""
+    import logging
+    check(); pattern=None
+    try:
+        candidate=node.GetValuePattern() if hasattr(node,'GetValuePattern') else None
+        if candidate is not None and not candidate.IsReadOnly:
+            # Check readable value support too before committing to this route.
+            current=candidate.Value
+            role=getattr(node,'ControlTypeName','')
+            from cueglide.dokkaebi import is_address_label
+            singleline=role=='EditControl' and (getattr(node,'IsMultiline',None) is False or is_address_label(getattr(node,'Name','')))
+            if isinstance(current,str) and (not current or replace or (singleline and '\n' not in current and '\r' not in current)): pattern=candidate
+    except Exception:
+        pattern=None  # Capability probing has not written anything.
+    route='value_pattern' if pattern is not None else 'unicode'
+    logging.getLogger(__name__).info('type_text path=%s',route)
+    if pattern is not None:
+        for end in list(range(8,len(text),8))+[len(text)]:
+            if chunk_before: chunk_before()
+            check(); result=pattern.SetValue(text[:end]); check()
+            if result is False or pattern.Value!=text[:end]: raise RuntimeError('Literal input verification failed')
+            if chunk_check: chunk_check(text[:end])
+        return route
+    for start in range(0,len(text),8):
+        if chunk_before: chunk_before()
+        for offset in range(0,len(encoded:=text[start:start+8].encode('utf-16-le')),2):
+            check(); send_unicode(int.from_bytes(encoded[offset:offset+2],'little')); check()
+        if chunk_check: chunk_check(text[:start+8])
+    return route
+
+def _read_control_text(node):
+    try:
+        pattern=node.GetValuePattern()
+        value=pattern.Value
+        if isinstance(value,str): return value
+    except Exception: pass
+    try:
+        value=node.GetTextPattern().DocumentRange.GetText(-1)
+        if isinstance(value,str): return value
+    except Exception: pass
+    return None
+
+def verified_literal(node,text,check,send_unicode,replace=False,emit=None):
+    before=_read_control_text(node)
+    observed=before; insertion=None; base=None
+    def unchanged():
+        if _read_control_text(node)!=observed: raise DesktopError('input_unverified')
+    def chunk(prefix):
+        nonlocal observed,insertion,base
+        check(); actual=_read_control_text(node)
+        if insertion is None and isinstance(actual,str):
+            if actual==prefix: insertion=0; base=''
+            elif isinstance(before,str):
+                offset=actual.find(prefix)
+                if offset>=0 and actual[:offset]+actual[offset+len(prefix):]==before: insertion=offset; base=before
+        ok=insertion is not None and actual==base[:insertion]+prefix+base[insertion:]
+        if emit: emit({'phase':'chunk','ok':ok,'changed':[] if ok else ['입력 필드']})
+        if not ok: raise DesktopError('input_unverified')
+        observed=actual
+    try: route=type_literal(node,text,check,send_unicode,replace=replace,chunk_check=chunk,chunk_before=unchanged)
+    except Exception:
+        if emit: emit({'phase':'chunk','ok':False,'changed':['입력 필드']})
+        raise
+    # UIA providers can update asynchronously; only observe, never resend.
+    deadline=time.monotonic()+.5
+    while True:
+        check(); after=_read_control_text(node)
+        normalize=lambda value:value.replace('\r\n','\n') if isinstance(value,str) else value
+        actual=normalize(after); wanted=normalize(text); old=normalize(before)
+        valid=isinstance(actual,str) and (actual==wanted if route=='value_pattern' else (not wanted or (wanted in actual and actual!=old)))
+        if valid: return route
+        if time.monotonic()>=deadline: raise DesktopError('input_unverified')
+        time.sleep(.025)
+
+def _dialog_node(node):
+    if getattr(node,'ControlTypeName','') not in ('WindowControl','PaneControl','GroupControl','CustomControl'): return False
+    try:
+        if getattr(node,'IsDialog',False) is True: return True
+        if str(getattr(node,'AriaRole','')).lower() in ('dialog','alertdialog'): return True
+        if 'dialog' in str(getattr(node,'ClassName','')).lower(): return True
+    except Exception: pass
+    try: return node.GetWindowPattern().IsModal is True
+    except Exception: return False
+
+
+def _dialog_description(node,fallback):
+    def clean(value): return ''.join(c for c in str(value) if c.isprintable())[:160]
+    try:
+        name=clean(node.Name)
+        if name and name!=clean(fallback): return name
+        # Only inspect this dialog's short text, never the surrounding page.
+        pending=[node]; visited=[]
+        for _ in range(5):
+            children=[]
+            for parent in pending[:12]:
+                visited.append(parent)
+                try: children.extend(parent.GetChildren()[:12])
+                except Exception: pass
+            for child in children[:24]:
+                if getattr(child,'IsPassword',False): continue
+                if getattr(child,'ControlTypeName','') not in ('TextControl','DocumentControl'): continue
+                text=clean(getattr(child,'Name',''))
+                if text and text!=clean(fallback): return text
+            pending=children[:12]
+    except Exception: pass
+    return clean(fallback)
+
+
+def _descendant_dialog(root):
+    """Bounded metadata-only search; page text is read only inside a dialog."""
+    pending=[(root,0)]; retained=[]; deadline=time.monotonic()+.2
+    while pending and len(retained)<128 and time.monotonic()<deadline:
+        node,depth=pending.pop(0); retained.append(node)
+        if _dialog_node(node): return node
+        if depth>=8 or getattr(node,'IsPassword',False): continue
+        try: pending.extend((child,depth+1) for child in node.GetChildren()[:24])
+        except Exception: pass
+    return None
+
+
+def check_focus_tree(node,hwnd,foreground,root_window,window_title):
+    """An owned popup is harmless only while focus stays in the original edit."""
+    if node is None: raise DesktopError('focus_target')
+    original=node; seen=set(); ancestors=[]
+    for _ in range(50):
+        if node is None or id(node) in seen: break
+        seen.add(id(node)); ancestors.append(node); role=getattr(node,'ControlTypeName','')
+        native=getattr(node,'NativeWindowHandle',0)
+        title=''.join(c for c in str(getattr(node,'Name','')) if c.isprintable())[:160]
+        dialog=_dialog_node(node)
+        if role in ('WindowControl','PaneControl'):
+            if role=='WindowControl' and native!=hwnd and title and title!=window_title(hwnd): dialog=True
+        if dialog or (native and root_window(native)!=hwnd):
+            raise DesktopError('dialog',title=_dialog_description(node,window_title(hwnd)) if dialog else title or window_title(native or foreground))
+        if native==hwnd:
+            if foreground!=hwnd and getattr(original,'ControlTypeName','') not in ('EditControl','ComboBoxControl'):
+                raise DesktopError('dialog',title=window_title(foreground))
+            return tuple(original.GetRuntimeId() or ())
+        node=node.GetParentControl()
+    raise DesktopError('focus_target')
+
+class FrozenFrame:
+    def __init__(self,hwnd,roi,frame): self.hwnd=hwnd; self.roi=roi; self.frame=frame
+    def get(self): return self.frame
+
+class SearchCancel:
+    def __init__(self,parent=None): self.parent=parent; self.local=threading.Event()
+    def set(self): self.local.set()
+    def is_set(self): return self.local.is_set() or (self.parent is not None and self.parent.is_set())
+    def wait(self,timeout=None):
+        end=None if timeout is None else time.monotonic()+timeout
+        while not self.is_set():
+            if end is not None and time.monotonic()>=end: return False
+            self.local.wait(.02 if end is None else min(.02,max(0,end-time.monotonic())))
+        return True
+
+def _supported(fn,*args,**kwargs):
+    parameters=inspect.signature(fn).parameters
+    if not any(p.kind==p.VAR_KEYWORD for p in parameters.values()): kwargs={k:v for k,v in kwargs.items() if k in parameters}
+    return fn(*args,**kwargs)
+
+def _inside(rect,roi):
+    return roi is None or (roi[0]<=rect[0]<rect[2]<=roi[2] and roi[1]<=rect[1]<rect[3]<=roi[3])
+
+class Desktop:
+    def foreground_hwnd(self): return self._api().user.GetForegroundWindow()
+    def verification_snapshot(self,hwnd):
+        import uiautomation as auto
+        from cueglide import windows
+        from cueglide.dokkaebi import is_address_label
+        with auto.UIAutomationInitializerInThread():
+            window=windows._window(hwnd); pending=[auto.ControlFromHandle(hwnd)]; count=0; controls={}; dialogs=[]; url=None
+            while pending and count<2048:
+                node=pending.pop(0); count+=1
+                if _dialog_node(node): dialogs.append(str(getattr(node,'Name','Dialog')))
+                target=windows._target(node,window,page=True)
+                if target is not None:
+                    value=None if target.protected else _read_control_text(node)
+                    try: toggle=node.GetTogglePattern().ToggleState
+                    except Exception: toggle=None
+                    controls[target.key]={'name':target.label,'role':target.role,'rect':target.rect,'value':value,'toggle':toggle}
+                    if is_address_label(target.label): url=value
+                try: pending.extend(node.GetChildren())
+                except Exception: pass
+            return {'title':windows._title(hwnd),'url':url,'foreground':self._foreground_belongs(hwnd),'dialogs':dialogs,'controls':controls}
+    def navigate(self,url,window=None):
+        window=window or self.open_app('edge'); hwnd=window['hwnd']
+        self.focus_window(window)
+        self.press_keys(hwnd,'ctrl+l'); self.type_text(hwnd,url); before=self.document_state(hwnd); self.press_keys(hwnd,'enter')
+        deadline=time.monotonic()+10
+        while time.monotonic()<deadline:
+            if getattr(self,'cancel_event',None) is not None and self.cancel_event.is_set(): raise RuntimeError()
+            after=self.document_state(hwnd)
+            if after!=before: return {'window':window,'verified':True}
+            time.sleep(.3)
+        raise DesktopError('input_unverified')
+    def document_state(self,hwnd):
+        import uiautomation as auto
+        from cueglide import windows
+        with auto.UIAutomationInitializerInThread():
+            pending=[auto.ControlFromHandle(hwnd)]; retained=[]; documents=[]; address=None
+            from cueglide.dokkaebi import is_address_label
+            while pending and len(retained)<128:
+                node=pending.pop(0); retained.append(node)
+                role=getattr(node,'ControlTypeName','')
+                if role=='DocumentControl': documents.append((node.Name,tuple(node.GetRuntimeId() or ())))
+                if role=='EditControl' and is_address_label(getattr(node,'Name','')): address=_read_control_text(node)
+                try: pending.extend(node.GetChildren()[:24])
+                except Exception: pass
+            return (windows._title(hwnd),address,tuple(documents))
+    def _api(self):
+        if getattr(self,'_win_api',None) is not None: return self._win_api
+        import ctypes as c
+        from ctypes import wintypes as w
+        from cueglide import launch
+        api=launch._Desktop()
+        api.kernel.GetCurrentThreadId.restype=w.DWORD
+        api.user.GetWindowThreadProcessId.restype=w.DWORD
+        api.user.AttachThreadInput.argtypes=(w.DWORD,w.DWORD,w.BOOL)
+        api.user.BringWindowToTop.argtypes=(w.HWND,)
+        api.user.GetAncestor.argtypes=(w.HWND,w.UINT); api.user.GetAncestor.restype=w.HWND
+        api.user.GetWindow.argtypes=(w.HWND,w.UINT); api.user.GetWindow.restype=w.HWND
+        self._win_api=api
+        return api
+    def _image(self, api, hwnd):
+        import ctypes as c
+        from ctypes import wintypes as w
+        from pathlib import PureWindowsPath
+        pid=w.DWORD()
+        api.user.GetWindowThreadProcessId(hwnd,c.byref(pid))
+        handle=api.kernel.OpenProcess(0x1000,False,pid.value)
+        if not handle: return ''
+        try:
+            image=c.create_unicode_buffer(32768); size=w.DWORD(len(image))
+            if api.kernel.QueryFullProcessImageNameW(handle,0,image,c.byref(size)):
+                return PureWindowsPath(image.value).name.lower()
+            return ''
+        finally: api.kernel.CloseHandle(handle)
+    def list_windows(self):
+        from cueglide import windows
+        api=self._api()
+        return [{'hwnd':h,'title':windows._title(h),'app':self._image(api,h)}
+                for h in api.windows() if api.user.IsWindowVisible(h) and windows._title(h)]
+    def _owned_handle(self,hwnd,candidate):
+        from cueglide import windows
+        return windows._foreground_matches(hwnd,candidate)
+    def _foreground_belongs(self,hwnd):
+        u=self._api().user; foreground=u.GetForegroundWindow()
+        return self._owned_handle(hwnd,foreground) and u.GetForegroundWindow()==foreground
+    def _ensure_input_window(self,hwnd):
+        cancel=getattr(self,'cancel_event',None)
+        if cancel is not None and cancel.is_set(): raise RuntimeError()
+        if not self._foreground_belongs(hwnd): self._foreground(hwnd)
+        if not self._foreground_belongs(hwnd) or (cancel is not None and cancel.is_set()): raise RuntimeError()
+    def _dialog_title(self,foreground,hwnd=None):
+        from cueglide import windows
+        fallback=windows._title(foreground)[:160]
+        try:
+            import uiautomation as auto
+            with auto.UIAutomationInitializerInThread():
+                try:
+                    node=auto.GetFocusedControl(); ancestors=[]
+                    for _ in range(32):
+                        if node is None: break
+                        ancestors.append(node)
+                        if _dialog_node(node):
+                            description=_dialog_description(node,fallback)
+                            if description!=fallback: return description
+                        node=node.GetParentControl()
+                except Exception: pass
+                for handle in dict.fromkeys((hwnd or foreground,foreground)):
+                    try: dialog=_descendant_dialog(auto.ControlFromHandle(handle))
+                    except Exception: continue
+                    if dialog is not None:
+                        description=_dialog_description(dialog,fallback)
+                        if description!=fallback: return description
+                return fallback
+        except Exception: return fallback
+    def _foreground(self, hwnd):
+        from ctypes import wintypes as w
+        import ctypes as c
+        api=self._api(); u=api.user
+        from cueglide import windows
+        foreground=u.GetForegroundWindow()
+        if foreground and foreground!=hwnd and u.GetAncestor(foreground,3)==hwnd and windows._pid(foreground)==windows._pid(hwnd) and not self._foreground_belongs(hwnd):
+            raise DesktopError('dialog',title=self._dialog_title(foreground,hwnd))
+        if self._foreground_belongs(hwnd) and not u.IsIconic(hwnd): return
+        if u.IsIconic(hwnd): u.ShowWindowAsync(hwnd,9)
+        attached=[]
+        current=api.kernel.GetCurrentThreadId()
+        try:
+            for handle in (u.GetForegroundWindow(),hwnd):
+                pid=w.DWORD(); tid=u.GetWindowThreadProcessId(handle,c.byref(pid))
+                if tid and tid!=current and tid not in attached and u.AttachThreadInput(current,tid,True): attached.append(tid)
+            u.BringWindowToTop(hwnd); u.SetForegroundWindow(hwnd)
+        finally:
+            for tid in reversed(attached): u.AttachThreadInput(current,tid,False)
+        for _ in range(10):
+            if self._foreground_belongs(hwnd): return
+            time.sleep(.05)
+        foreground=u.GetForegroundWindow()
+        if foreground and foreground!=hwnd and u.GetAncestor(foreground,3)==hwnd and windows._pid(foreground)==windows._pid(hwnd):
+            raise DesktopError('dialog',title=self._dialog_title(foreground,hwnd))
+        raise DesktopError('foreground')
+    def open_app(self, name):
+        from cueglide import launch, windows
+        if name not in APPS: raise ValueError()
+        if name in ('chrome','edge'):
+            hwnd=launch.open_browser(name)
+            return {'hwnd':hwnd,'title':windows._title(hwnd),'app':{'chrome':'chrome.exe','edge':'msedge.exe'}[name]}
+        import os, subprocess
+        from pathlib import Path
+        system=Path(os.environ.get('SystemRoot',r'C:\Windows'))
+        paths={'notepad':system/'System32/notepad.exe','calculator':system/'System32/calc.exe','explorer':system/'explorer.exe','paint':system/'System32/mspaint.exe'}
+        images={'notepad':{'notepad.exe'},'calculator':{'calculatorapp.exe','calculator.exe','calc.exe'},'explorer':{'explorer.exe'},'paint':{'mspaint.exe'},'settings':{'systemsettings.exe'}}[name]
+        before={w['hwnd'] for w in self.list_windows()}
+        try:
+            if name=='settings': os.startfile('ms-settings:')
+            else: subprocess.Popen([str(paths[name])],shell=False)
+        except OSError as exc: raise DesktopError('launch') from exc
+        deadline=time.monotonic()+10; start=time.monotonic(); found=[]
+        while time.monotonic()<deadline:
+            found=[w for w in self.list_windows() if w['app'] in images]
+            new=[w for w in found if w['hwnd'] not in before]
+            if new: found=new; break
+            if found and time.monotonic()-start>=1: break
+            time.sleep(.1)
+        if not found: raise DesktopError('window_missing')
+        window=found[0]; self._foreground(window['hwnd']); return window
+    def focus_window(self, window): self._foreground(window['hwnd'])
+    def snapshot(self, hwnd):
+        from cueglide import windows
+        result=windows.snapshot(hwnd,page=True); self.target_aliases={t.key:list(getattr(t,'aliases',())) for t in result}
+        return result
+    def select_option(self,hwnd,target,option):
+        from cueglide import windows
+        if getattr(self,'cancel_event',None) is not None and self.cancel_event.is_set(): raise RuntimeError()
+        result=windows.select_option(hwnd,target,option,cancel_event=getattr(self,'cancel_event',None))
+        if not isinstance(result,dict) or _window_text(result.get('selected',''))!=_window_text(option): raise DesktopError('input_unverified')
+        return result
+    def click(self, hwnd, target):
+        self.ensure_input_ready(hwnd)
+        from cueglide import windows
+        return windows.click(hwnd,target)
+    def click_vision(self, hwnd, target):
+        import ctypes as c
+        from cueglide import windows
+        vision=target['_vision']; model=target['_model']
+        baseline=target['baseline']; retried=False
+        deadline=target.get('observed_at',0)+30
+        cancel=target.get('_cancel')
+        def check_live():
+            windows._check_time(deadline)
+            if cancel is not None and cancel.is_set(): raise RuntimeError()
+        def validate(current):
+            nonlocal baseline,retried
+            check_live()
+            if not vision.region_matches(baseline,current,target['rect']):
+                if retried: raise RuntimeError()
+                retried=True
+                if not _supported(vision.revalidate,target['query'],hwnd,model,target['rect'],baseline,current,roi=target.get('roi'),cancel=cancel): raise RuntimeError()
+            baseline=current
+            check_live()
+        check_live()
+        if not windows._CLICK_LOCK.acquire(False): raise RuntimeError()
+        try:
+            identity=windows._window(hwnd)[0]
+            rect=target['rect']; bounds=identity[3]
+            if not (bounds[0]<=rect[0]<rect[2]<=bounds[2] and bounds[1]<=rect[1]<rect[3]<=bounds[3]): raise RuntimeError()
+            point=windows._center(rect); origin=windows._pointer()
+            windows._check_surface(hwnd,point)
+            validate(_supported(vision.capture,hwnd,roi=target.get('roi'),maximum=target.get('maximum',1024),model_id=getattr(model,'model','qwen3')))
+            if windows._pointer()!=origin or windows._window(hwnd)[0]!=identity: raise RuntimeError()
+            windows._check_surface(hwnd,point); check_live()
+            if not windows.user.SetCursorPos(point.x,point.y): raise RuntimeError()
+            time.sleep(.08)
+            validate(_supported(vision.capture,hwnd,roi=target.get('roi'),maximum=target.get('maximum',1024),model_id=getattr(model,'model','qwen3')))
+            if windows._window(hwnd)[0]!=identity or windows._pointer()!=(point.x,point.y): raise RuntimeError()
+            windows._check_surface(hwnd,point); check_live()
+            events=(windows._Input*2)(windows._Input(mouse=windows._Mouse(flags=2)),windows._Input(mouse=windows._Mouse(flags=4)))
+            if windows.user.SendInput(2,events,c.sizeof(windows._Input))!=2: raise RuntimeError()
+            return msg('server.vision.clicked')
+        finally: windows._CLICK_LOCK.release()
+    def click_region(self,hwnd,target):
+        import ctypes as c
+        from cueglide import windows
+        cancel=getattr(self,'cancel_event',None)
+        def check():
+            if cancel is not None and cancel.is_set(): raise RuntimeError()
+        if not windows._CLICK_LOCK.acquire(False): raise RuntimeError()
+        try:
+            check(); identity=windows._window(hwnd)[0]; bounds=identity[3]
+            if not _inside(target.rect,bounds): raise RuntimeError()
+            point=windows._center(target.rect); origin=windows._pointer()
+            windows._check_surface(hwnd,point); check()
+            if windows._window(hwnd)[0]!=identity or windows._pointer()!=origin: raise RuntimeError()
+            if not windows.user.SetCursorPos(point.x,point.y): raise RuntimeError()
+            time.sleep(.08); check(); windows._check_surface(hwnd,point)
+            if windows._window(hwnd)[0]!=identity or windows._pointer()!=(point.x,point.y): raise RuntimeError()
+            events=(windows._Input*2)(windows._Input(mouse=windows._Mouse(flags=2)),windows._Input(mouse=windows._Mouse(flags=4)))
+            if windows.user.SendInput(2,events,c.sizeof(windows._Input))!=2: raise RuntimeError()
+            return msg('server.tool.done',label=msg('server.tool.click'))
+        finally: windows._CLICK_LOCK.release()
+    def move_pointer(self, hwnd, target):
+        from cueglide import windows
+        return windows.move(hwnd,target,deadline=time.monotonic()+2)
+    def _checked_focus(self,auto,hwnd,target=None,expected=None,allow_unbound=False):
+        from cueglide import windows
+        if not self._foreground_belongs(hwnd): raise DesktopError('focus_target')
+        node=auto.GetFocusedControl()
+        try:
+            identity=check_focus_tree(node,hwnd,windows.user.GetForegroundWindow(),lambda handle:windows.user.GetAncestor(handle,2),windows._title)
+        except DesktopError as exc:
+            if exc.code=='dialog' and exc.values.get('title') in (windows._title(hwnd),windows._title(windows.user.GetForegroundWindow())):
+                exc.values['title']=self._dialog_title(windows.user.GetForegroundWindow(),hwnd)
+            raise
+        if node.IsPassword or (not identity and not (allow_unbound and windows.user.GetForegroundWindow()==hwnd)): raise DesktopError('focus_target')
+        if expected is not None:
+            current=node; matched=False
+            for _ in range(12):
+                if current is None: break
+                if tuple(current.GetRuntimeId() or ())==expected: matched=True; break
+                current=current.GetParentControl()
+            if not matched: raise DesktopError('focus_target')
+        elif target is not None:
+            current=node; matched=False; window=windows._window(hwnd)
+            for _ in range(12):
+                if current is None: break
+                candidate=windows._target(current,window,page=True)
+                if candidate is not None and candidate.key==target.key: matched=True; break
+                current=current.GetParentControl()
+            if not matched: raise DesktopError('focus_target')
+        windows._check_keys()
+        return node,identity
+    def reset_input_guard(self):
+        self._last_input_verified=None; self._last_focus=None
+    def ensure_input_ready(self,hwnd,allow_unbound=False):
+        import uiautomation as auto
+        self._ensure_input_window(hwnd)
+        with auto.UIAutomationInitializerInThread(): self._checked_focus(auto,hwnd,allow_unbound=allow_unbound)
+    def focused_target_info(self,hwnd):
+        import uiautomation as auto
+        from cueglide import windows
+        with auto.UIAutomationInitializerInThread():
+            if not self._foreground_belongs(hwnd): raise RuntimeError()
+            node=auto.GetFocusedControl()
+            return {'name':node.Name,'role':node.ControlTypeName.removesuffix('Control'),'is_password':bool(node.IsPassword)}
+    def input_is_empty(self,hwnd,target=None):
+        import uiautomation as auto
+        with auto.UIAutomationInitializerInThread():
+            node,_=self._checked_focus(auto,hwnd,target=target)
+            value=_read_control_text(node)
+            return value=='' if isinstance(value,str) else None
+    def typed_value_matches(self,hwnd,target):
+        saved=getattr(self,'_verified_input',None)
+        if target is None or saved is None or saved[:2]!=(hwnd,target.key): return False
+        import uiautomation as auto
+        from cueglide import windows
+        with auto.UIAutomationInitializerInThread():
+            pending=[auto.ControlFromHandle(hwnd)]; retained=[]; window=windows._window(hwnd)
+            while pending and len(retained)<128:
+                node=pending.pop(0); retained.append(node)
+                candidate=windows._target(node,window,page=True)
+                if candidate is not None and candidate.key==target.key: return _read_control_text(node)==saved[2]
+                try: pending.extend(node.GetChildren()[:24])
+                except Exception: pass
+        return False
+    def type_text(self, hwnd, text, target=None, replace=False):
+        self._last_input_verified=False; self._last_focus=None
+        self._ensure_input_window(hwnd)
+        import uiautomation as auto
+        import ctypes as c
+        from ctypes import wintypes as w
+        from cueglide import windows
+        class Keyboard(c.Structure):
+            _fields_=[('vk',w.WORD),('scan',w.WORD),('flags',w.DWORD),('time',w.DWORD),('extra',c.c_size_t)]
+        class Payload(c.Union):
+            _fields_=[('keyboard',Keyboard),('mouse',windows._Mouse)]
+        class Input(c.Structure):
+            _anonymous_=('payload',)
+            _fields_=[('kind',w.DWORD),('payload',Payload)]
+        with auto.UIAutomationInitializerInThread():
+            node,identity=self._checked_focus(auto,hwnd,target=target)
+            if node.ControlTypeName not in ('EditControl','ComboBoxControl'):
+                try: writable_document=node.ControlTypeName=='DocumentControl' and node.GetValuePattern().IsReadOnly is False
+                except Exception: writable_document=False
+                if not writable_document: raise DesktopError('focus_target')
+            self._last_input_verified=False
+            def check():
+                cancel=getattr(self,'cancel_event',None)
+                if cancel is not None and cancel.is_set(): raise RuntimeError()
+                self._checked_focus(auto,hwnd,expected=identity)
+            def send_unicode(unit):
+                events=(Input*2)(Input(kind=1,keyboard=Keyboard(scan=unit,flags=4)),Input(kind=1,keyboard=Keyboard(scan=unit,flags=6)))
+                if windows.user.SendInput(2,events,c.sizeof(Input))!=2: raise RuntimeError()
+            try: _type_with_readback(node,lambda:verified_literal(node,text,check,send_unicode,replace=replace,emit=getattr(self,'verify_emit',None)))
+            except Exception:
+                self._verified_input=None
+                raise
+            self._verified_input=(hwnd,target.key,_read_control_text(node)) if target is not None else None
+            self._last_focus=(hwnd,identity); self._last_input_verified=True
+    def press_keys(self, hwnd, keys, target=None):
+        self._ensure_input_window(hwnd)
+        import uiautomation as auto
+        from cueglide.dokkaebi import is_address_label
+        allowed={'ctrl+l':'{Ctrl}l','enter':'{Enter}','tab':'{Tab}','escape':'{Esc}','ctrl+a':'{Ctrl}a','ctrl+c':'{Ctrl}c','ctrl+v':'{Ctrl}v','alt+f4':'{Alt}{F4}','win+r':'{Win}r'}
+        keys=keys.lower()
+        if keys not in allowed: raise ValueError()
+        hud_platform.map_keys(keys,'win32')
+        with auto.UIAutomationInitializerInThread():
+            remembered=getattr(self,'_last_focus',None)
+            expected=remembered[1] if target is None and remembered and remembered[0]==hwnd else None
+            establish=keys in ('ctrl+l','escape','alt+f4','win+r')
+            if not establish and expected is None and target is None: raise DesktopError('focus_target')
+            if keys in ('enter','tab','ctrl+v') and getattr(self,'_last_input_verified',None) is False: raise DesktopError('input_unverified')
+            self._checked_focus(auto,hwnd,target=None if establish else target,expected=None if establish else expected,**({'allow_unbound':True} if keys in ('ctrl+l','escape') else {}))
+            cancel=getattr(self,'cancel_event',None)
+            if cancel is not None and cancel.is_set(): raise RuntimeError()
+            auto.SendKeys(allowed[keys])
+            if keys=='ctrl+l':
+                deadline=time.monotonic()+.5
+                while True:
+                    node,identity=self._checked_focus(auto,hwnd,allow_unbound=True)
+                    if node.ControlTypeName=='EditControl' and identity and is_address_label(node.Name): break
+                    if time.monotonic()>=deadline: raise DesktopError('focus_target')
+                    cancel=getattr(self,'cancel_event',None)
+                    if cancel is not None and cancel.is_set(): raise RuntimeError()
+                    time.sleep(.025)
+                self._last_focus=(hwnd,identity); self._last_input_verified=None
+            elif keys not in ('ctrl+a','ctrl+c'):
+                self._last_focus=None
+
+class Tools:
+    def __init__(self, desktop=None, overlay=None, policy=None, vision=None, model=None, verify_click=False):
+        self.desktop=desktop or hud_platform.get_desktop(); self.overlay=overlay; self.targets={}
+        if vision is None:
+            try:
+                from . import vision
+            except ImportError: pass
+        self.lang='ko'; self.cancel_event=None; self.depth='balanced'; self.clock=time.monotonic
+        self.region_targets={}; self._cache=None; self._cache_key=None; self._cache_lock=threading.RLock(); self._jobs_lock=threading.Lock(); self._jobs=[]; self.hud_titles={'도깨비 · DOKKAEBI'}; self.hud_url=None
+        self._uia_states={}
+        self.verify_click=verify_click
+        self.policy=policy; self.vision=vision; self.model=model; self.vision_targets={}
+    def configured_model_id(self):
+        from . import models
+        model=self.model
+        if isinstance(model,models.Model) and isinstance(model.id,str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}',model.id): return model.id
+        endpoint=getattr(model,'endpoint',None)
+        if endpoint is not None:
+            from urllib.parse import urlsplit
+            url=urlsplit(endpoint.base)
+            value=endpoint.model
+            if url.scheme in ('http','https') and url.hostname and not url.username and not url.password and isinstance(value,str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}',value): return value
+        return None
+    def _ensure_vision(self): check_vision_policy(self.model,self.policy)
+    def _vision_model(self,cancel=None):
+        self._ensure_vision()
+        selected_model=self.model
+        inner=_supported(self._vision_adapter,cancel=cancel)
+        def guarded(messages):
+            if (cancel is not None and cancel.is_set()) or self.model is not selected_model: raise RuntimeError()
+            self._ensure_vision()  # Last check immediately before handing image messages to the adapter.
+            result=inner(messages)
+            if cancel is not None and cancel.is_set(): raise RuntimeError()
+            return result
+        configured=getattr(getattr(self.model,'endpoint',None),'model',None) or getattr(self.model,'model',None) or getattr(self.model,'id','qwen3')
+        from . import models
+        if isinstance(self.model,models.Model):
+            try: configured=models.config_for(self.model.id,self.policy,settings=getattr(self.model,'settings',None),secret_getter=getattr(self.model,'secret_getter',None))[2]
+            except Exception: pass
+        guarded.model=getattr(inner,'model',configured); guarded.model_id=guarded.model
+        return guarded
+    def _vision_adapter(self,cancel=None):
+        endpoint=getattr(self.model,'endpoint',None)
+        if endpoint is not None:
+            if self.policy is not None:
+                from urllib.parse import urlsplit
+                host=(urlsplit(endpoint.base).hostname or '').lower().rstrip('.')
+                from .models import _allowed_hosts
+                if host not in {h.lower().rstrip('.') for h in _allowed_hosts(self.policy)}: raise PermissionError()
+            from .vision import OpenAICompatVision
+            return OpenAICompatVision(endpoint.base,endpoint.model,endpoint.key)
+        if hasattr(self.model,'vision'):
+            import inspect
+            if 'cancel' in inspect.signature(self.model.vision).parameters:
+                model=self.model
+                return lambda messages:model.vision(messages,cancel=cancel or self.cancel_event)
+            return self.model.vision
+        return self.model
+    def _hide_overlay(self):
+        if self.overlay:
+            self.overlay.hide()
+            if self.overlay.flush() is False: raise RuntimeError()
+    def _capture(self,hwnd,**kwargs):
+        self._hide_overlay()
+        return _supported(self.vision.capture,hwnd,**kwargs)
+    def _frame(self,cache,hwnd,roi,maximum,model_id):
+        if cache is not None:
+            try: return cache.get()
+            except Exception: pass
+        return self._capture(hwnd,roi=roi,maximum=maximum,model_id=model_id) if hasattr(self.vision,'capture') else None
+    def close(self):
+        with self._jobs_lock:
+            for job in self._jobs: job.set()
+        with self._cache_lock:
+            cache,self._cache=self._cache,None; self._cache_key=None
+        if cache is not None: threading.Thread(target=cache.close,daemon=True).start()
+    def _region(self,context):
+        region=context.get('region')
+        if region and self.clock()-region.get('set_at',region.get('at',0))>=300:
+            context['region']=None; context['target']=None; context['target_id']=None
+            self.region_targets.clear(); self.targets.clear(); self.vision_targets.clear(); self.close(); return None
+        return region
+    def prepare_action(self,name,args,context):
+        self._region(context)
+        if name not in ('click','type_text','highlight','move_pointer'): return
+        key=args.get('target_id') or context.get('target_id')
+        metadata=self.vision_targets.get(key)
+        if metadata and self.clock()-metadata.get('observed_at',0)>=30: raise DesktopError('stale_target')
+        if key in self.region_targets and not context.get('region'): raise DesktopError('region_expired')
+        region=context.get('region')
+        if name not in ('click','type_text') or not region or args.get('target_id'): return
+        if key in self.region_targets and self.region_targets[key]['set_at']==region['set_at']: return
+        hwnd=region.get('hwnd')
+        if not hwnd: raise ValueError()
+        rect=tuple(region['rect'])
+        candidates=[t for t in self.desktop.snapshot(hwnd) if _inside(t.rect,rect)]
+        if name=='type_text': candidates=[t for t in candidates if t.role in ('Edit','Document')]
+        from cueglide.core import Target
+        import uuid
+        if candidates:
+            x,y=(rect[0]+rect[2])/2,(rect[1]+rect[3])/2
+            target=min(candidates,key=lambda t:((t.rect[0]+t.rect[2])/2-x)**2+((t.rect[1]+t.rect[3])/2-y)**2)
+            coordinate=False
+        else:
+            target=Target('region:'+uuid.uuid4().hex,'선택 영역','Region',rect); coordinate=True
+        self.targets[target.key]=target
+        self.region_targets[target.key]={'set_at':region['set_at'],'coordinate':coordinate}
+        context['target_id']=target.key
+        context['target']={'name':target.label,'role':target.role,'source':'region'}
+    def _validate_id(self,args,context):
+        key=args.get('target_id') or context.get('target_id')
+        if key in self._uia_states:
+            hwnd,state=self._uia_states[key]
+            if hwnd!=(context.get('window') or {}).get('hwnd') or self.desktop.document_state(hwnd)!=state: raise DesktopError('stale_target')
+        if key in self.vision_targets and self.clock()-self.vision_targets[key]['observed_at']>=30: raise DesktopError('stale_target')
+        if key in self.region_targets and self._region(context) is None: raise DesktopError('region_expired')
+    def _roi(self,context):
+        region=self._region(context)
+        if region: return tuple(region['rect'])
+        target=self.targets.get(context.get('target_id'))
+        if target:
+            l,t,r,b=target.rect; return (l-96,t-96,r+96,b+96)
+        return None
+    def warm(self,context):
+        if self.vision is None or not hasattr(self.vision,'FrameCache') or self.model is None: return None
+        self._ensure_vision()
+        window=context.get('window') or {}; hwnd=window.get('hwnd')
+        if not hwnd: return None
+        roi=self._roi(context); maximum=768 if self.depth=='fast' else 1024
+        model_id=getattr(self._vision_model(),'model','qwen3'); key=(hwnd,roi,maximum,model_id)
+        with self._cache_lock:
+            if self._cache_key!=key:
+                old=self._cache
+                self._cache=_supported(self.vision.FrameCache,hwnd,roi=roi,maximum=maximum,model_id=model_id,capture_fn=self._capture)
+                self._cache_key=key
+                if old is not None: threading.Thread(target=old.close,daemon=True).start()
+            self._cache.start(); return self._cache
+    def _find_hybrid(self,query,hwnd,context):
+        import copy
+        context=copy.deepcopy(context)
+        roi=self._roi(context); selected=self._region(context) is not None
+        maximum=768 if self.depth=='fast' else 1024
+        cancel=SearchCancel(self.cancel_event); results=queue.Queue()
+        with self._jobs_lock:
+            self._jobs=[j for j in self._jobs if not j.is_set()]; self._jobs.append(cancel)
+        def uia():
+            try:
+                candidates=[t for t in self.desktop.snapshot(hwnd) if not selected or _inside(t.rect,roi)]
+                result=field_matches(query,candidates,getattr(self.desktop,'target_aliases',None))
+                if roi is not None: result.sort(key=lambda t:not _inside(t.rect,roi))
+                results.put(('uia',result[:5],None))
+            except Exception as exc: results.put(('uia',[],exc))
+        def visual():
+            from .models import ModelError
+            try:
+                self._ensure_vision()
+                if cancel.is_set(): return
+                self._hide_overlay(); model=self._vision_model(cancel)
+                cache=self.warm(context)
+                before=self._frame(cache,hwnd,roi,maximum,model.model)
+                supplied=FrozenFrame(hwnd,roi,before) if before is not None else None
+                rows=_supported(self.vision.locate,query,hwnd,model,cancel=cancel,frame_cache=supplied,roi=roi,maximum=maximum)
+                if cancel.is_set(): return
+                # A selected region never falls back to a full-window image.
+                if not rows and roi is not None and not selected:
+                    roi_full=None
+                    before=self._capture(hwnd,roi=roi_full,maximum=maximum,model_id=model.model) if hasattr(self.vision,'capture') else None
+                    rows=_supported(self.vision.locate,query,hwnd,model,cancel=cancel,roi=None,maximum=maximum)
+                    used_roi=None
+                else: used_roi=roi
+                if cancel.is_set(): return
+                after=self._capture(hwnd,roi=used_roi,maximum=maximum,model_id=model.model) if hasattr(self.vision,'capture') else None
+                valid=[]
+                for row in (rows if isinstance(rows,list) else [rows] if rows else [])[:5]:
+                    if not isinstance(row,dict) or not row.get('rect') or not _inside(row['rect'],roi if selected else None): continue
+                    if before is not None and (not hasattr(self.vision,'revalidate') or not _supported(self.vision.revalidate,query,hwnd,model,row['rect'],before,after,roi=used_roi,cancel=cancel)): continue
+                    valid.append(dict(row,hwnd=hwnd,baseline=after,query=query,roi=used_roi,maximum=maximum,observed_at=self.clock()))
+                results.put(('vision',valid,None))
+            except (CloudVisionDenied,PermissionError,ModelError): results.put(('vision',[],None))
+            except Exception as exc: results.put(('vision',[],exc))
+        threading.Thread(target=uia,daemon=True,name='hud-uia-find').start()
+        use_vision=self.vision is not None and self.model is not None
+        if use_vision: threading.Thread(target=visual,daemon=True,name='hud-vision-find').start()
+        uia_done=False; vision_done=not use_vision; visual_result=[]; visual_error=None
+        deadline=time.monotonic()+35
+        try:
+            while time.monotonic()<deadline:
+                if self.cancel_event is not None and self.cancel_event.is_set(): raise RuntimeError()
+                try: source,rows,error=results.get(timeout=.02)
+                except queue.Empty: continue
+                if source=='uia':
+                    uia_done=True
+                    if rows: return rows,{}
+                else: vision_done=True; visual_result=rows; visual_error=error
+                if uia_done and vision_done:
+                    if visual_error is not None: raise visual_error
+                    from cueglide.core import Target
+                    found=[]; metadata={}
+                    for row in visual_result:
+                        import uuid
+                        key='vision:'+uuid.uuid4().hex
+                        found.append(Target(key,row.get('name',query),row.get('role','Button'),tuple(row['rect'])))
+                        metadata[key]=row
+                    return found,metadata
+            raise RuntimeError()
+        finally: cancel.set()
+
+    def _is_hud(self,window):
+        title=str(window.get('title','')).strip()
+        return title in self.hud_titles or bool(self.hud_url and self.hud_url in title)
+    def _windows(self):
+        rows=[w for w in self.desktop.list_windows() if not self._is_hud(w)]
+        try: foreground=self.desktop.foreground_hwnd()
+        except (AttributeError,RuntimeError,OSError): foreground=None
+        if any(w['hwnd']==foreground for w in rows): self._last_non_hud_foreground=foreground
+        return rows
+    def _resolve_window(self,query,context):
+        query=_window_text(query)
+        all_rows=self._windows()
+        rows=[w for w in all_rows if query and query in _window_text(w['title']+' '+w.get('app','')+' '+canonical_app(w.get('app','')))]
+        if not rows and not query:
+            allowed={canonical_app(x) for x in self.policy.allowed_apps} if self.policy else app_names(getattr(self.desktop,'system',None))
+            controllable=[w for w in all_rows if canonical_app(w.get('app','')) in allowed]
+            current=next((w for w in controllable if w['hwnd']==(context.get('window') or {}).get('hwnd')),None)
+            if current is not None: return current
+            if len(controllable)==1: return controllable[0]
+        if len(rows)==1: return rows[0]
+        current=(context.get('window') or {}).get('hwnd')
+        chosen=[w for w in rows if w['hwnd']==current]
+        if len(chosen)==1: return chosen[0]
+        import difflib
+        try: foreground=self.desktop.foreground_hwnd()
+        except (AttributeError,RuntimeError,OSError): foreground=None
+        ranked=sorted(all_rows,key=lambda w:difflib.SequenceMatcher(None,query,_window_text(w['title'])).ratio(),reverse=True)[:3]
+        def public(w):
+            title=self.mask_args('find',{'query':_window_text(w['title'])[:160]},context)['query']
+            return {'title':title,'foreground':w['hwnd']==foreground or bool(w.get('foreground',False))}
+        candidates=[public(w) for w in ranked]
+        browsers=[w for w in all_rows if canonical_app(w.get('app','')) in ('chrome','edge') and (w['hwnd']==foreground or w.get('foreground',False))]
+        try: previous=self.desktop.previous_foreground_hwnd()
+        except (AttributeError,RuntimeError,OSError): previous=getattr(self,'_last_non_hud_foreground',None)
+        suggested=[w for w in all_rows if w['hwnd']==previous]
+        mismatch=bool(query and not rows and len(suggested)==1)
+        raise DesktopError('window_query_mismatch' if mismatch else 'window_query',candidates=' · '.join(w['title'] for w in candidates),window_candidates=candidates,foreground_candidate=public(browsers[0]) if len(browsers)==1 else None,suggested=public(suggested[0]) if mismatch else None)
+    def policy_allows(self,name,args,context):
+        if self.policy is None: return True
+        allowed={canonical_app(x) for x in self.policy.allowed_apps}
+        if name=='navigate' and not context.get('window') and not args.get('window'): return 'edge' in allowed
+        if name=='open_app': return canonical_app(args.get('name','')) in allowed
+        if name=='list_windows': return True
+        rows=self._windows()
+        if name=='focus_window' or args.get('window'):
+            query=args.get('query','') if name=='focus_window' else args['window']
+            try: selected=self._resolve_window(query,context)
+            except DesktopError: return True  # Resolution errors are not policy denials; run/preflight rejects them.
+            return canonical_app(selected.get('app','')) in allowed
+        hwnd=(context.get('window') or {}).get('hwnd')
+        if hwnd is None: return True  # Missing context is resolved separately, never treated as an app ban.
+        return any(w['hwnd']==hwnd and canonical_app(w.get('app','')) in allowed for w in rows)
+    def preflight(self,name,args,context):
+        """Validate known prerequisites without focusing, clicking, or typing."""
+        try:
+            if name not in PARAMS or not isinstance(args,dict) or set(args)-set(PARAMS[name]) or any(not isinstance(v,str) and not (name=='wait_for' and k=='timeout_s' and type(v) in (int,float)) for k,v in args.items()): raise ValueError()
+            if name=='focus_window' or args.get('window'):
+                self._resolve_window(args.get('query','') if name=='focus_window' else args['window'],context)
+            elif name not in ('open_app','list_windows','navigate') and not (context.get('window') or {}).get('hwnd'):
+                raise DesktopError('window_query')
+            if name=='navigate': navigation_url(args.get('url',''))
+            if name in ('click','type_text','move_pointer','press_keys','select_option'):
+                self._validate_id(args,context)
+                target=self.targets.get(args.get('target_id') or context.get('target_id'))
+                if args.get('target_id') and target is None: raise DesktopError('find_first')
+                window=context.get('window') or {}
+                remembered=getattr(self.desktop,'_last_focus',None)
+                known=target is not None or (remembered and remembered[0]==window.get('hwnd'))
+                if name=='press_keys':
+                    keys=args.get('keys','').lower().replace(' ','')
+                    if context.get('_input_unverified') and keys in ('enter','tab','ctrl+v'): raise DesktopError('input_unverified')
+                    if keys not in ('ctrl+l','escape','alt+f4','win+r') and not known and not context.get('_address_focused'): raise DesktopError('find_first')
+                elif not known and not context.get('region') and not (name=='type_text' and context.get('_address_focused')):
+                    raise DesktopError('find_first')
+            return None
+        except DesktopError as exc:
+            key='server.error.'+exc.code
+            result={'ok':False,'say':msg(key,self.lang,**exc.values),'key':key,'data':None}
+            if exc.code in ('window_query','window_query_mismatch'): result.update(self._window_error_data(exc)); result['say']+=' '+exc.values.get('candidates','')
+            if exc.code in ('find_first','focus_target'): result['next_action']='find(query="대상 이름"); click(target_id="반환된 id"); type_text 또는 press_keys'
+            return result
+        except (ValueError,TypeError,KeyError): return {'ok':False,'say':msg('server.error.invalid',self.lang),'key':'server.error.invalid','data':None}
+    def target_source(self,args,context):
+        key=args.get('target_id') or context.get('target_id')
+        return 'region' if key in self.region_targets else 'vision' if key in self.vision_targets else 'uia'
+    def _window_error_data(self,exc):
+        rows=exc.values.get('window_candidates',[])
+        return {'candidates':[w['title'] for w in rows],'window_candidates':rows,'foreground_candidate':exc.values.get('foreground_candidate'),'suggested':exc.values.get('suggested'),'next_action':'Retry once with an exact candidate title only when it matches the requested task; otherwise ask the user. Do not silently switch windows.'}
+    def is_secret(self,args,context):
+        target=dict(context.get('target') or {})
+        actual=self.targets.get(args.get('target_id') or context.get('target_id'))
+        if actual is not None: target.update(name=actual.label,is_password=bool(target.get('is_password') or getattr(actual,'is_password',False) or getattr(actual,'protected',False)))
+        if actual is None and hasattr(self.desktop,'focused_target_info'):
+            try: target.update(self.desktop.focused_target_info((context.get('window') or {}).get('hwnd')))
+            except Exception: return True  # Unidentified input must not expose its text in an approval.
+        return secret_text(args.get('text',''),target)
+    def password_secret(self,args,context):
+        target=dict(context.get('target') or {}); actual=self.targets.get(args.get('target_id') or context.get('target_id'))
+        return bool(target.get('is_password') or target.get('protected') or getattr(actual,'protected',False) or getattr(actual,'is_password',False) or any(risk_match(getattr(actual,'label',target.get('name','')),word) for word in PASSWORD_LABELS))
+    def masked_input(self,args,context): return masked(args.get('text',''),card=not self.password_secret(args,context))
+    def mask_args(self,name,args,context):
+        secret=name=='type_text' and self.is_secret(args,context)
+        def clean(value,key=''):
+            if isinstance(value,str): return self.masked_input(args,context) if secret and key=='text' else re.sub(r'(?<=//)[^/@\s]+@','●●●●@',CARD_PATTERN.sub(lambda m:masked(m.group()),value))
+            if isinstance(value,dict): return {k:clean(v,k) for k,v in value.items()}
+            if isinstance(value,list): return [clean(v,key) for v in value]
+            return value
+        return clean(args)
+
+    def schema(self):
+        return [{'type':'function','function':{'name':n,'description':msg('server.tool.'+n,self.lang)+(' — Use for dropdown/list/select/ComboBox (드롭다운/목록/선택 상자). First find the ComboBox, then provide its target_id and option text. Reads back the selection.' if n=='select_option' else ''), 'parameters':{'type':'object','properties':{k:({'type':v,'enum':sorted(app_names(getattr(self.desktop,'system',None)))} if n=='open_app' and k=='name' else {'type':v}) for k,v in p.items()},'additionalProperties':False,'required':[k for k in p if k not in ('target_id','window','replace')]}}} for n,p in PARAMS.items()]
+    def classify(self, name, args, context, _legacy=False):
+        context=dict(context or {})
+        actual=self.targets.get(args.get('target_id') or context.get('target_id'))
+        target=dict(context.get('target') or {})
+        if name=='type_text' and actual is None and hasattr(self.desktop,'focused_target_info'):
+            try: target.update(self.desktop.focused_target_info((context.get('window') or {}).get('hwnd')))
+            except Exception: context['_unknown_focus']=True
+        if actual is not None:
+            target.update(name=getattr(actual,'label',''),is_password=bool(target.get('is_password') or getattr(actual,'is_password',False) or getattr(actual,'protected',False)))
+        if self.target_source(args,context) in ('vision','region'): target['source']=self.target_source(args,context)
+        context['target']=target
+        if name=='press_keys' and args.get('keys','').lower()=='enter' and hasattr(self.desktop,'typed_value_matches'):
+            try: context['_verified_enter']=self.desktop.typed_value_matches((context.get('window') or {}).get('hwnd'),actual)
+            except Exception: context['_verified_enter']=False
+        return (classify_risk if _legacy else classify)({'name':name,'args':args},context,self.policy)
+    def high_risk(self,name,args,context): return self.classify(name,args,context,_legacy=True)=='high'
+    def _focus_for_input(self,window,allow_unbound=False):
+        if self._is_hud(window): raise ValueError()
+        if self.cancel_event is not None and self.cancel_event.is_set(): raise RuntimeError()
+        if hasattr(self.desktop,'list_windows'):
+            current=next((w for w in self.desktop.list_windows() if w['hwnd']==window['hwnd']),None)
+            if current is None or self._is_hud(current): raise ValueError()
+        if hasattr(self.desktop,'focus_window'): self.desktop.focus_window(window)
+        if hasattr(self.desktop,'ensure_input_ready'): _supported(self.desktop.ensure_input_ready,window['hwnd'],allow_unbound=allow_unbound)
+        if self.cancel_event is not None and self.cancel_event.is_set(): raise RuntimeError()
+    def begin_verification(self,emit=None):
+        self.verify_emit=emit; self._observed={}; self._touched={}; self.verification_ms=[]; self._legacy_states={}; self._legacy_written={}; self._unverified_mutations=0
+    def _verify_event(self,phase,changed,started):
+        elapsed=max(0,int((time.monotonic()-started)*1000)); self.verification_ms.append(elapsed)
+        labels=[self.mask_args('find',{'query':str(label)}, {})['query'][:100] for label in changed]
+        if self.verify_emit: self.verify_emit({'phase':phase,'ok':not changed,'changed':labels,'ms':elapsed,**({'reason':'verification_unavailable'} if 'verification_unavailable' in changed else {})})
+        return labels
+    @staticmethod
+    def _verification_diff(before,after,keys):
+        changed=[]
+        for field in ('title','url','dialogs'):
+            if before.get(field)!=after.get(field): changed.append({'title':'창 제목','url':'주소','dialogs':'대화상자'}[field])
+        for key in keys:
+            old=before.get('controls',{}).get(key); new=after.get('controls',{}).get(key)
+            if old and (not new or any(old.get(field)!=new.get(field) for field in ('name','role','value','toggle')) or max(abs(a-b) for a,b in zip(old['rect'],new['rect']))>=16): changed.append(old['name'])
+        return changed
+    def final_verification(self):
+        if not hasattr(self,'_observed'): self.begin_verification()
+        started=time.monotonic(); changed=[]
+        if not hasattr(self.desktop,'verification_snapshot'):
+            if self._unverified_mutations: changed.append('verification_unavailable')
+            for hwnd in self._legacy_states:
+                changed.extend(self._legacy_check(hwnd))
+            return self._verify_event('final',changed,started)
+        for hwnd,keys in self._touched.items():
+            try: changed.extend(self._verification_diff(self._observed[hwnd],self.desktop.verification_snapshot(hwnd),keys))
+            except Exception: changed.append('창 상태 확인 실패')
+        return self._verify_event('final',changed,started)
+    def run(self,name,args,context):
+        try:
+            # Pure capability validation precedes verification; never execute an
+            # action just to discover whether the backend supports it.
+            if name=='press_keys' and isinstance(args,dict) and isinstance(args.get('keys'),str):
+                hud_platform.map_keys(args['keys'],getattr(self.desktop,'system',None))
+            return self._verified_run(name,args,context)
+        except PlatformUnavailable as exc:
+            say=msg('server.error.platform',self.lang,say=exc.say)
+            if exc.say not in say: say+=' '+exc.say
+            return {'ok':False,'say':say,'key':'server.error.platform','data':None}
+        except ValueError:
+            return {'ok':False,'say':msg('server.error.invalid',self.lang),'key':'server.error.invalid','data':None}
+    def _verified_run(self,name,args,context):
+        if not hasattr(self,'_observed'): self.begin_verification()
+        if not hasattr(self.desktop,'verification_snapshot'): return self._legacy_run(name,args,context)
+        mutating=name not in READ_TOOLS
+        hwnd=(context.get('window') or {}).get('hwnd'); key=args.get('target_id') or context.get('target_id')
+        started=time.monotonic(); before=None
+        if mutating and hwnd:
+            try:
+                if name in ('click','type_text','press_keys','select_option'): self._focus_for_input(context['window'],allow_unbound=name=='press_keys' and args.get('keys','').lower() in ('ctrl+l','escape'))
+                before=self.desktop.verification_snapshot(hwnd)
+                changed=self._verification_diff(self._observed.get(hwnd,before),before,self._touched.get(hwnd,set())|({key} if key else set()))
+                if key and key in self.targets:
+                    expected=self.targets[key]; actual=before['controls'].get(key)
+                    if not actual or actual['name']!=expected.label or actual['role']!=expected.role or max(abs(a-b) for a,b in zip(actual['rect'],expected.rect))>=16: changed.append(expected.label)
+                if not before.get('foreground') or before.get('dialogs'): changed.append('전경 창 또는 대화상자')
+            except PlatformUnavailable: raise
+            except Exception: changed=['창 상태 확인 실패']
+            if self._verify_event('pre',changed,started): return {'ok':False,'say':'마지막 확인 이후 변경되었습니다. 대상을 다시 찾아 확인하세요.','key':'server.error.verification_changed','changed':changed,'verification_failed':True}
+        elif mutating: self._verify_event('pre',[],started)
+        self.desktop.verify_emit=lambda event:self.verify_emit(dict(event,ms=0)) if self.verify_emit else None
+        result=self._run(name,args,context)
+        if not result.get('ok'): return result
+        hwnd=(context.get('window') or {}).get('hwnd'); key=args.get('target_id') or context.get('target_id')
+        if hwnd:
+            started=time.monotonic()
+            try:
+                after=self.desktop.verification_snapshot(hwnd)
+                changed=self._verification_diff(self._observed.get(hwnd,after),after,self._touched.get(hwnd,set())-({key} if mutating and key else set()))
+                if mutating:
+                    changed=self._verification_diff(self._observed.get(hwnd,after),after,self._touched.get(hwnd,set())-({key} if key else set()))
+                    # Navigation/title changes are expected results; modal appearance is still reported.
+                    changed=[label for label in changed if label not in ('창 제목','주소')]
+                    old_control=(before or {}).get('controls',{}).get(key,{})
+                    new_control=after['controls'].get(key,{})
+                    if name=='click' and old_control.get('toggle') is not None and new_control.get('toggle')==old_control['toggle']: changed.append(old_control['name'])
+                    if key in after['controls']: self._touched.setdefault(hwnd,set()).add(key)
+                if not changed: self._observed[hwnd]=after
+            except PlatformUnavailable: raise
+            except Exception: changed=['작업 후 상태 확인 실패']
+            self._verify_event('post' if mutating else 'checkpoint',changed,started)
+            if changed: return dict(result,ok=False,say='작업 중 상태가 변경되었습니다. 대상을 다시 확인하세요.',verification_failed=True,changed=changed)
+        return result
+    def _legacy_check(self,hwnd):
+        changed=[]
+        try:
+            if hasattr(self.desktop,'document_state'):
+                state=self.desktop.document_state(hwnd)
+                if hwnd in self._legacy_states and state!=self._legacy_states[hwnd]: changed.append('창 또는 입력 내용')
+            for key in self._legacy_written.get(hwnd,set()):
+                target=self.targets.get(key)
+                if hasattr(self.desktop,'typed_value_matches') and not self.desktop.typed_value_matches(hwnd,target): changed.append(getattr(target,'label','입력 필드'))
+        except PlatformUnavailable: raise
+        except Exception: changed.append('창 또는 대화상자')
+        return changed
+    def _legacy_run(self,name,args,context):
+        mutating=name not in READ_TOOLS; hwnd=(context.get('window') or {}).get('hwnd'); started=time.monotonic()
+        capable=hasattr(self.desktop,'document_state') or hasattr(self.desktop,'typed_value_matches')
+        changed=self._legacy_check(hwnd) if capable and hwnd else []
+        if not capable: changed=['verification_unavailable']
+        if changed:
+            self._verify_event('pre' if mutating else 'checkpoint',changed,started)
+            if capable or (mutating and self._unverified_mutations): return {'ok':False,'say':'상태 검증이 불가능하거나 마지막 확인 이후 변경되었습니다. 대상을 다시 확인하세요.','key':'server.error.verification_changed' if capable else 'server.error.verification_unavailable','verification_failed':True,'changed':changed}
+        elif mutating: self._verify_event('pre',[],started)
+        result=self._run(name,args,context)
+        if not result.get('ok'): return result
+        hwnd=(context.get('window') or {}).get('hwnd'); started=time.monotonic(); changed=[]
+        if mutating and not capable: self._unverified_mutations+=1; changed=['verification_unavailable']
+        if capable and hwnd:
+            try:
+                if name=='type_text':
+                    key=args.get('target_id') or context.get('target_id'); self._legacy_written.setdefault(hwnd,set()).add(key)
+                    if hasattr(self.desktop,'typed_value_matches') and not self.desktop.typed_value_matches(hwnd,self.targets.get(key)): changed.append('입력 필드')
+                if hasattr(self.desktop,'document_state'):
+                    import copy
+                    self._legacy_states[hwnd]=copy.deepcopy(self.desktop.document_state(hwnd))
+                else: self._legacy_states[hwnd]=None
+            except PlatformUnavailable: raise
+            except Exception: changed.append('창 또는 대화상자')
+        self._verify_event('post' if mutating else 'checkpoint',changed,started)
+        if changed and capable: return dict(result,ok=False,verification_failed=True,say='작업 후 상태가 변경되었습니다. 대상을 다시 확인하세요.')
+        return result
+    def _run(self, name, args, context):
+        try:
+            if name not in PARAMS or not isinstance(args,dict) or set(args)-set(PARAMS[name]): raise ValueError()
+            if any(not isinstance(v,str) and not (name=='wait_for' and k=='timeout_s' and type(v) in (int,float)) for k,v in args.items()): raise ValueError()
+            if not self.policy_allows(name,args,context):
+                return {'ok':False,'say':msg('server.agent.policy',self.lang),'key':'server.agent.policy','data':None}
+            if name=='type_text': context['_input_unverified']=True
+            self.prepare_action(name,args,context)
+            if name in ('click','type_text','highlight','move_pointer','select_option'): self._validate_id(args,context)
+            d=self.desktop; d.cancel_event=self.cancel_event; data=None; say=msg('server.tool.done',self.lang,label=msg('server.tool.'+name,self.lang))
+            if name=='list_windows':
+                observed=d.list_windows()
+                data=[w for w in observed if not self._is_hud(w)]
+                if self.policy: data=[w for w in data if canonical_app(w.get('app','')) in {canonical_app(x) for x in self.policy.allowed_apps}]
+                if not data:
+                    excluded=len(observed)
+                    key='server.windows.filtered_empty' if excluded else 'server.windows.no_controllable'
+                    context['last_action']=msg('server.tool.list_windows',self.lang)
+                    return {'ok':True,'say':msg(key,self.lang,count=excluded),'data':[],'key':key,'values':{'count':excluded}}
+                say=msg('server.windows.list',self.lang,windows=' · '.join(w['title'] for w in data[:15]))
+            elif name=='open_app':
+                args['name']=canonical_app(args['name'])
+                if args['name'] not in app_names(getattr(self.desktop,'system',None)): raise PlatformUnavailable('app')
+                context['window']=data=d.open_app(args['name']); context['target']=None; context['target_id']=None; self.targets.clear()
+            elif name=='focus_window':
+                selected=self._resolve_window(args['query'],context)
+                d.focus_window(selected); context['window']=data=selected; context['target']=None; context['target_id']=None; self.targets.clear()
+            elif name=='navigate':
+                url,host,_=navigation_url(args['url'])
+                window=self._resolve_window(args['window'],context) if args.get('window') else context.get('window')
+                if window and (self._is_hud(window) or canonical_app(window.get('app','')) not in ('edge','chrome')): raise ValueError()
+                data=d.navigate(url,window)
+                if not isinstance(data,dict) or data.get('verified') is not True or not data.get('window'): raise DesktopError('input_unverified')
+                context['window']=data['window']; context['target']=None; context['target_id']=None; self.targets.clear(); context['_site_host']=host
+                context.setdefault('_visited_sites',[]).append([data['window']['hwnd'],host])
+                context.pop('_typed_target',None); context.pop('_paste_target',None)
+            else:
+                window=context.get('window')
+                if args.get('window'):
+                    selected=self._resolve_window(args['window'],context)
+                    window=context['window']=selected; self.targets.clear(); context['target']=None; context['target_id']=None
+                if not window: raise ValueError()
+                if self._is_hud(window): raise ValueError()
+                hwnd=window['hwnd']
+                if name=='select_option':
+                    target=self.targets.get(args.get('target_id') or context.get('target_id'))
+                    if target is None or target.role!='ComboBox': raise ValueError()
+                    data=d.select_option(hwnd,target,args['option'])
+                    if not isinstance(data,dict) or _window_text(data.get('selected',''))!=_window_text(args['option']): raise DesktopError('input_unverified')
+                    return {'ok':True,'say':say,'data':data}
+                if name in ('click','type_text','press_keys'): self._focus_for_input(window,allow_unbound=name=='press_keys' and args['keys'].lower() in ('ctrl+l','escape'))
+                if name=='look':
+                    if self.vision is None or self.model is None: raise RuntimeError()
+                    self._ensure_vision()
+                    # A description covers the whole window unless the user selected a region.
+                    look_context=dict(context,target_id=None,target=None)
+                    self._hide_overlay(); roi=self._roi(look_context); cache=self.warm(look_context); model=self._vision_model(self.cancel_event)
+                    if cache is not None and hasattr(self.vision,'_ask'):
+                        maximum=768 if self.depth=='fast' else 1024
+                        frame=self._frame(cache,hwnd,roi,maximum,model.model)
+                        data=self.vision._ask(hwnd,args['question'],model,cancel=self.cancel_event,frame_cache=FrozenFrame(hwnd,roi,frame),roi=roi,maximum=maximum)[0]
+                    else: data=_supported(self.vision.describe,hwnd,args['question'],model,roi=roi,cancel=self.cancel_event)
+                    say=data if isinstance(data,str) else msg('server.agent.done',self.lang) 
+                elif name in ('find','wait_for'):
+                    if name=='wait_for':
+                        timeout=float(args.get('timeout_s',10))
+                        if not 0<=timeout<=10: raise ValueError()
+                        deadline=time.monotonic()+timeout
+                        while True:
+                            if self.cancel_event is not None and self.cancel_event.is_set(): raise RuntimeError()
+                            region=self._region(context)
+                            observed=[t for t in d.snapshot(hwnd) if not region or _inside(t.rect,region['rect'])]
+                            found=field_matches(args['query'],observed,getattr(d,'target_aliases',None))[:5]
+                            if found or time.monotonic()>=deadline: break
+                            if observed and not any(t.role=='ProgressBar' or _window_text(t.label).strip(' .…') in ('loading','로딩 중','불러오는 중') for t in observed): break
+                            pause=min(.3,max(0,deadline-time.monotonic()))
+                            if self.cancel_event is not None: self.cancel_event.wait(pause)
+                            else: time.sleep(pause)
+                        self.vision_targets={}
+                    else: found,self.vision_targets=self._find_hybrid(args['query'],hwnd,context)
+                    self.targets={t.key:t for t in found}
+                    self._uia_states={}
+                    if found and hasattr(d,'document_state'):
+                        state=d.document_state(hwnd)
+                        self._uia_states={t.key:(hwnd,state) for t in found if t.key not in self.vision_targets}
+                    data=[{'id':t.key,'name':t.label,'role':t.role,'rect':t.rect,'source':'vision' if t.key in self.vision_targets else 'uia'} for t in found]
+                    for item in data:
+                        if item['role']=='ComboBox': item['hint']='use select_option(target_id='+repr(item['id'])+', option=desired value)'
+                    context['target_id']=found[0].key if found else None
+                    context['target']={'name':found[0].label,'role':found[0].role,'source':'vision' if found[0].key in self.vision_targets else 'uia'} if found else None
+                    if found and self.overlay: self.overlay.show(found[0].rect,'도깨비 · '+found[0].label,'find')
+                    if not found:
+                        import difflib
+                        observed=d.snapshot(hwnd)
+                        loading=any(t.role=='ProgressBar' or _window_text(t.label).strip(' .…') in ('loading','로딩 중','불러오는 중') for t in observed)
+                        closest=sorted(observed,key=lambda t:difflib.SequenceMatcher(None,_window_text(args['query']),_window_text(t.label)).ratio(),reverse=True)[:3]
+                        candidates=[t.label for t in closest]
+                        return {'ok':False,'say':msg('server.error.not_found',self.lang)+' '+ ' · '.join(candidates),'key':'server.error.not_found','data':[],'candidates':candidates,'loading':loading,'next_action':'wait_for(query='+repr(args['query'])+', timeout_s=10) if loading; otherwise find one of the candidate names'}
+                elif name=='press_keys':
+                    if context.get('_input_unverified') and args['keys'].lower().replace(' ','') in ('enter','tab','ctrl+v'): raise DesktopError('input_unverified')
+                    hud_platform.map_keys(args['keys'],getattr(d,'system',None))
+                    expected=self.targets.get(context.get('target_id'))
+                    keys=args['keys'].lower().replace(' ','')
+                    selecting=selection_key(keys)
+                    if selecting:
+                        empty=None
+                        if hasattr(d,'input_is_empty'):
+                            try: empty=_supported(d.input_is_empty,hwnd,target=expected)
+                            except Exception: pass  # Unknown contents require overwrite approval.
+                        context['_selection']={'hwnd':hwnd,'target_id':context.get('target_id'),'empty':empty is True}
+                    if 'target' in inspect.signature(d.press_keys).parameters: d.press_keys(hwnd,args['keys'],target=expected)
+                    else: d.press_keys(hwnd,args['keys'])
+                    if keys=='ctrl+v': context['_paste_target']=[hwnd,context.get('target_id')]
+                    if args['keys'].lower().replace(' ','') in ('ctrl+l','win+r'):
+                        context['_address_focused']=True; context['target']=None; context['target_id']=None
+                    if args['keys'].lower()=='ctrl+l': context['_input_unverified']=False
+                else:
+                    target=self.targets.get(args.get('target_id') or context.get('target_id'))
+                    if args.get('target_id') and target is None: raise ValueError()
+                    if name=='type_text':
+                        context['_input_unverified']=True
+                        if getattr(target,'is_password',False) or getattr(target,'protected',False): raise ValueError()
+                        if target is not None and target.key in self.region_targets:
+                            if self.overlay: self._hide_overlay()
+                            if self.region_targets[target.key]['coordinate']: d.click_region(hwnd,target); target=None
+                            else: d.click(hwnd,target)
+                        replace=args.get('replace','false').lower()=='true'
+                        if replace:
+                            if 'replace' not in inspect.signature(d.type_text).parameters: raise RuntimeError()
+                            d.type_text(hwnd,args['text'],target,replace=True)
+                        else: d.type_text(hwnd,args['text'],target)
+                        context['_typed_this_turn']=True; context['_input_unverified']=False
+                        context['_typed_target']=[hwnd,context.get('target_id')]
+                        context.pop('_selection',None)
+                    else:
+                        if target is None: raise ValueError()
+                        if name=='highlight':
+                            if self.overlay: self.overlay.show(target.rect,'도깨비 · '+target.label,'find')
+                        elif name=='click':
+                            if self.overlay: self.overlay.hide(); self.overlay.flush()
+                            if target.key in self.region_targets and self.region_targets[target.key]['coordinate']:
+                                d.click_region(hwnd,target); say=msg('server.tool.done',self.lang,label=msg('server.tool.click',self.lang))
+                            elif target.key in self.vision_targets:
+                                if not hasattr(d,'click_vision'): raise RuntimeError()
+                                self._ensure_vision()
+                                metadata=dict(self.vision_targets[target.key],_vision=self.vision,_model=self._vision_model(),_cancel=self.cancel_event)
+                                d.click_vision(hwnd,metadata); say=msg('server.vision.clicked',self.lang)
+                            else:
+                                data={'observation':d.click(hwnd,target)}
+                                say=msg('server.tool.done',self.lang,label=msg('server.tool.click',self.lang))
+                            context['target_id']=target.key
+                            context['target']={'name':target.label,'role':target.role,'source':self.target_source({'target_id':target.key},context)}
+                            if self.verify_click and self.vision is not None and self.model is not None:
+                                try:
+                                    self._hide_overlay()
+                                    verified,reason=_supported(self.vision.verify,hwnd,target.label+' 클릭 결과',self._vision_model(self.cancel_event),roi=self._roi(context),cancel=self.cancel_event)
+                                    data={'verified':verified,'reason':reason}
+                                    say+=' '+reason
+                                except CloudVisionDenied: say+=' '+msg('server.error.cloud_vision',self.lang)
+                                except Exception: say+=' '+msg('server.error.verify',self.lang)
+                        else:
+                            data={'observation':d.move_pointer(hwnd,target)}
+                            say=msg('server.tool.done',self.lang,label=msg('server.tool.move_pointer',self.lang))
+            if name in ('find','click','focus_window','open_app') or (name=='press_keys' and args.get('keys','').lower().replace(' ','') in ('escape','ctrl+l','win+r')):
+                context.pop('_selection',None)
+            if name in ('focus_window','open_app','click') or (name=='press_keys' and args.get('keys','').lower().replace(' ','') in ('escape','ctrl+l','win+r','tab')):
+                context.pop('_typed_target',None)
+            if name in ('focus_window','find'):
+                context['_input_unverified']=False
+                context['_address_focused']=False
+                if hasattr(d,'reset_input_guard'): d.reset_input_guard()
+            context['last_action']=msg('server.tool.'+name,self.lang)
+            if name in ('open_app','focus_window'):
+                try: self.warm(context)
+                except Exception: pass
+            return {'ok':True,'say':say,'data':data}
+        except Exception as exc:
+            if isinstance(exc,PlatformUnavailable):
+                say=msg('server.error.platform',self.lang,say=exc.say)
+                if exc.say not in say: say+=' '+exc.say
+                return {'ok':False,'say':say,'key':'server.error.platform','data':None}
+            if isinstance(exc,CloudVisionDenied): key='server.error.cloud_vision'
+            elif isinstance(exc,DesktopError): key='server.error.'+(exc.code if exc.code in ERRORS else 'launch')
+            elif isinstance(exc,(ValueError,KeyError,TypeError)): key='server.error.invalid'
+            elif isinstance(exc,PermissionError): key='server.error.permission'
+            elif isinstance(exc,OSError): key='server.error.os'
+            elif isinstance(exc,RuntimeError): key='server.error.surface'
+            else: key='server.error.unexpected'
+            result={'ok':False,'say':msg(key,self.lang,**getattr(exc,'values',{})),'key':key,'data':None}
+            if isinstance(exc,DesktopError) and exc.code in ('window_query','window_query_mismatch'): result.update(self._window_error_data(exc)); result['say']+=' '+exc.values.get('candidates','')
+            if isinstance(exc,DesktopError) and exc.code=='focus_target':
+                result['say']+=' '+msg('server.error.find_first',self.lang)
+                result['next_action']='먼저 find(query="입력칸 또는 버튼 이름")로 대상을 찾고 click(target_id="반환된 id") 후 다시 입력하세요.'
+            if isinstance(exc,DesktopError) and exc.code=='partial_input':
+                context['_input_unverified']=True; context.pop('_typed_target',None)
+                result.update(partially_typed=True,readback=exc.values['readback'],next_action='Request overwrite approval, then type_text(target_id=current target, text=desired complete value, replace="true"). Do not continue or count this field as complete.')
+            return result

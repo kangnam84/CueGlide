@@ -1,0 +1,6 @@
+{
+  "seed": 303,
+  "chain": ["S16", "G04"],
+  "failure_code": "UNAPPROVED_ENTER",
+  "minimality": "not_minimized"
+}

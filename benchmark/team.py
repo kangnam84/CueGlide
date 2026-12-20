@@ -59,62 +59,44 @@ def reports(team, output):
 
 
 def evidence(folder, version):
-    """Require successful real Windows and model runs for this exact clean tree."""
+    """HUD replaces legacy journey/interaction (OpenUltron panel dependent).
+
+    Keep offline run evidence for regressions; HUD A/B/C proves actual tool,
+    model and application behavior. Latest current clean-HEAD failure wins.
+    """
+    from .hud_live import validate_receipt
     if not version.get("head") or version.get("dirty") is not False:
         raise ValueError("Commit the reviewed changes before final verification")
-    interaction = None
-    for path in sorted(folder.glob("interaction-*.json")):
-        data = json.loads(path.read_bytes())
-        if data.get("head") == version["head"] and data.get("dirty") is False:
-            interaction = (
-                path.name
-                if all(
-                    data.get(k) is True
-                    for k in (
-                        "passed",
-                        "keyboard_chat",
-                        "browser",
-                        "voice",
-                        "audio_requested",
-                    )
-                )
-                else None
-            )
-    if not interaction:
-        raise ValueError("Missing successful interaction --voice on current HEAD")
-    live = None
-    journey = None
-    for path in sorted(folder.glob("journey-*.json")):
-        data = json.loads(path.read_bytes())
-        if data.get("head") == version["head"] and data.get("dirty") is False:
-            journey = (
-                path.name
-                if all(data.get(key) is True for key in ("passed", "context", "plan"))
-                else None
-            )
-    models = {}
-    for path in sorted(folder.glob("run-*.json")):
-        data = json.loads(path.read_bytes())
-        if data.get("head") != version["head"] or data.get("dirty") is not False:
-            continue
-        ok = data.get("passed") is True and not data.get("required_not_passed")
-        if all(data.get(k) is True for k in ("live", "browsers", "ultron")):
-            live = path.name if ok and data.get("skipped") == 0 else None
-        if data.get("model") and data.get("model_id_hash"):
-            models[data["model_id_hash"]] = (
-                path.name
-                if ok and data.get("dokkaebi", {}).get("exact") == 24
-                else None
-            )
-    if not live or not journey or not models or not all(models.values()):
-        raise ValueError("Missing or failed live or model verification on current HEAD")
-    return {
-        "interaction": interaction,
-        "live": live,
-        "journey": journey,
-        "models": list(models.values()),
-        **version,
-    }
+    from . import evidence as receipts
+    selected={}
+    for kind in ('unit','live'):
+        candidates=[]
+        for path in folder.glob(kind+'-*.json'):
+            data=receipts.load(path)
+            if data.get('provenance',{}).get('head')==version['head']:
+                candidates.append((data.get('finished',0),path.name,data))
+        if candidates:
+            _,name,data=max(candidates,key=lambda item:(item[0],item[1]))
+            if receipts.validate(data) or not data.get('cases') or any(c['status']!='pass' for c in data['cases']):
+                raise ValueError('Latest v2 receipt failed validation')
+            selected['run' if kind=='unit' else 'live']=name
+    if selected:
+        if set(selected)!={'run','live'}: raise ValueError('Missing v2 unit or live receipt')
+        return dict(selected,**version)
+    def latest(pattern):
+        found = None
+        for path in sorted(folder.glob(pattern)):
+            data = json.loads(path.read_bytes())
+            if data.get("head") == version["head"] and data.get("dirty") is False:
+                found = (path.name, data)
+        return found
+    offline = latest("run-*.json")
+    live = latest("hud-live-*.json")
+    if not offline or offline[1].get("passed") is not True or offline[1].get("required_not_passed"):
+        raise ValueError("Missing successful offline run on current HEAD")
+    if not live or not validate_receipt(live[1]) or live[1]["passed"] is not True:
+        raise ValueError("Missing successful HUD A/B/C receipt on current HEAD")
+    return {"run": offline[0], "live": live[0], **version}
 
 
 def main():
@@ -136,6 +118,10 @@ def main():
     record = {} if start else json.loads(path.read_bytes())
     roles = args.roles if start else record["threads"].keys()
     rows = bb("thread", "list", "--parent-thread", parent, "--include-hidden")
+    if not start:
+        record['passed'] = False
+        from .harness import atomic_json
+        atomic_json(path, record)
     team = roster(rows, parent, environment, roles)
     ids = {name: row["id"] for name, row in team.items()}
     if start:
@@ -157,7 +143,13 @@ def main():
         )
         record["evidence"] = evidence(folder, revision())
         record["quality"] = assess()
-        record["passed"] = record["quality"]["passed"]
+        from .gates import evaluate_workspace
+        from .evidence import provenance
+        try:
+            record['gates'] = evaluate_workspace(Path.cwd(), provenance(Path.cwd()), record['quality'])
+        except Exception:
+            record['gates'] = {'passed': False, 'problems': ['gate_input_error']}
+        record["passed"] = record["quality"]["passed"] is True and record['gates']['passed'] is True
     path.write_text(json.dumps(record, indent=2), encoding="utf-8")
     print(path, record.get("quality", ids))
     return 0 if start or record["passed"] else 1

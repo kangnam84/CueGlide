@@ -24,5 +24,8 @@ voice = ["faster-whisper>=1.2,<2", "sounddevice>=0.5,<1", "numpy>=1.26,<3"]
 [project.gui-scripts]
 cueglide = "cueglide.__main__:main"
 
-[tool.setuptools]
-packages = ["cueglide"]
+[tool.setuptools.packages.find]
+include = ["cueglide*"]
+
+[tool.setuptools.package-data]
+"cueglide.hud" = ["static/*", "i18n/*.json", "guide/*.md"]

@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>org.dokkaebi.hud</string>
+<key>CFBundleName</key><string>Dokkaebi</string>
+<key>NSAppleEventsUsageDescription</key><string>요청한 앱의 창을 열고 제어하기 위해 자동화 권한을 사용합니다.</string>
+<key>NSMicrophoneUsageDescription</key><string>동의한 경우 음성 명령을 입력하기 위해 마이크를 사용합니다.</string>
+</dict></plist>

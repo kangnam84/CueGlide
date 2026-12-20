@@ -47,54 +47,21 @@ class TeamGate(unittest.TestCase):
 
     def test_fresh_success_required(self):
         with tempfile.TemporaryDirectory() as tmp:
-            folder = Path(tmp)
-            current = {"head": "a", "dirty": False}
-            live = current | {
-                "passed": True,
-                "live": True,
-                "browsers": True,
-                "ultron": True,
-                "skipped": 0,
-            }
-            (folder / "run-1.json").write_text(json.dumps(live))
-            with self.assertRaises(ValueError):
-                evidence(folder, current)
-            model = current | {
-                "passed": True,
-                "model": True,
-                "model_id_hash": "m",
-                "dokkaebi": {"exact": 24},
-            }
-            (folder / "run-2.json").write_text(json.dumps(model))
-            with self.assertRaises(ValueError):
-                evidence(folder, current)
-            (folder / "journey-1.json").write_text(
-                json.dumps(current | {"passed": True, "context": True, "plan": True})
-            )
-            interaction = current | {
-                "passed": True,
-                "keyboard_chat": True,
-                "browser": True,
-                "voice": True,
-                "audio_requested": True,
-            }
-            for key in (
-                "passed",
-                "keyboard_chat",
-                "browser",
-                "voice",
-                "audio_requested",
-            ):
-                (folder / "interaction-1.json").write_text(
-                    json.dumps(interaction | {key: False})
-                )
-                with self.assertRaises(ValueError):
-                    evidence(folder, current)
-            (folder / "interaction-2.json").write_text(json.dumps(interaction))
-            self.assertEqual(evidence(folder, current)["live"], "run-1.json")
-            for change in ({"dirty": True}, {"head": "b"}):
-                with self.assertRaises(ValueError):
-                    evidence(folder, current | change)
-            (folder / "run-3.json").write_text(json.dumps(live | {"passed": False}))
-            with self.assertRaises(ValueError):
-                evidence(folder, current)
+            folder=Path(tmp)
+            current={"head":"a","dirty":False}
+            (folder/"run-1.json").write_text(json.dumps(current|{"passed":True,"required_not_passed":[]}))
+            with self.assertRaises(ValueError): evidence(folder,current)
+            live=current|{"passed":True,"cases":[{"id":g,"passed":True,"ms":1,"reason":"ok"} for g in "ABC"],
+                "models":{"qwen-l40s":{"available":True,"reason":"ok","latency_ms":[1],"passed":True}}}
+            path=folder/"hud-live-1.json"
+            path.write_text(json.dumps(live))
+            self.assertEqual(evidence(folder,current)["live"],path.name)
+            for change in ({"dirty":True},{"head":"b"}):
+                with self.assertRaises(ValueError): evidence(folder,current|change)
+            for group in "ABC":
+                bad=json.loads(json.dumps(live));bad['cases']=[c for c in bad['cases'] if c['id']!=group]
+                path.write_text(json.dumps(bad))
+                with self.assertRaises(ValueError): evidence(folder,current)
+            path.write_text(json.dumps(live))
+            (folder/'hud-live-2.json').write_text(json.dumps(live|{'passed':False}))
+            with self.assertRaises(ValueError): evidence(folder,current)

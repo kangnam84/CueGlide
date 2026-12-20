@@ -1,0 +1,24 @@
+<!doctype html><html lang="ko"><head><meta charset="utf-8"><title>도깨비 코어 미리보기</title>
+<style>
+html,body{margin:0;height:100%;background:radial-gradient(ellipse at 50% 45%,#0A1630,#050B18 70%);color:#cfe0ff;font:14px Pretendard,"Malgun Gothic","Segoe UI",sans-serif;overflow:hidden}
+#stage{position:absolute;inset:0 0 64px 0;display:grid;place-items:center}
+#box{width:min(80vmin,560px);aspect-ratio:1}
+nav{position:absolute;left:0;right:0;bottom:16px;display:flex;gap:8px;justify-content:center;align-items:center}
+button{background:#12233d;color:#c8dcff;border:1px solid #29446b;border-radius:20px;padding:6px 14px;cursor:pointer;font:inherit}
+button.on{background:#2F7BFF;color:#fff;border-color:#2F7BFF}#info{font:12px "Cascadia Mono",monospace;color:#7794b8}
+body.shot nav{display:none}body.shot #stage{inset:0}
+</style></head><body>
+<div id="stage"><div id="box"></div></div>
+<nav><span id="b"></span><label>음량 <input id="lv" type="range" min="0" max="1" step="0.01" value="0"></label><span id="info"></span></nav>
+<script src="./core.js"></script>
+<script>
+var q=new URLSearchParams(location.search),st=q.get('state')||'idle';
+if(q.get('shot'))document.body.classList.add('shot');
+var mode=DokkaebiCore.mount(document.getElementById('box'));DokkaebiCore.setState(st,true);
+if(q.get('level'))DokkaebiCore.setLevel(+q.get('level'));
+document.getElementById('info').textContent=mode;
+DokkaebiCore.states.forEach(function(s){var b=document.createElement('button');b.textContent=s;b.className=s===st?'on':'';
+b.onclick=function(){DokkaebiCore.setState(s);[].forEach.call(document.querySelectorAll('nav button'),function(x){x.className=x===b?'on':''})};document.getElementById('b').appendChild(b)});
+document.getElementById('lv').oninput=function(e){DokkaebiCore.setLevel(+e.target.value)};
+if(st==='listening'&&!q.get('level')){var t0=performance.now();(function f(){DokkaebiCore.setLevel(Math.abs(Math.sin((performance.now()-t0)/180))*0.8);requestAnimationFrame(f)})()}
+</script></body></html>

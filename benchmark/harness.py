@@ -9,11 +9,52 @@ import subprocess
 import sys
 import time
 import unittest
+import uuid
+import tempfile
 from collections import Counter
 from pathlib import Path
 
 FIXTURE = Path(__file__).with_name("korean.json")
 FIXTURE_SHA256 = "ccc1048b9e30b5e44ed8d09a7c51d11e320d9952f30eadde922926b92a6f4847"
+
+
+def atomic_json(path, data):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(dir=path.parent, suffix='.tmp')
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+            json.dump(data, stream, ensure_ascii=False, allow_nan=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def suite_ids(suite):
+    for item in suite:
+        if isinstance(item, unittest.TestSuite):
+            yield from suite_ids(item)
+        else:
+            yield item.id()
+
+
+def save_unit_evidence(report, expected, prov, started, root):
+    from . import evidence
+    root = Path(root)
+    passed = set(report.get('passed_ids', []))
+    executed = set(report['executed'])
+    cases = [dict(id=ident, status='pass' if ident in passed else 'fail' if ident in executed else 'skip',
+                  failure_code=None if ident in passed else 'not_passed', trace=None, ms=None) for ident in expected]
+    extra = {'expected_case_ids': list(expected), 'executed_case_ids': sorted(executed),
+             'required_not_passed': report['required_not_passed'], 'seed': None, 'tier': 'offline',
+             'scenario_hash': hashlib.sha256((root / 'benchmark/hud_live_scenarios.json').read_bytes()).hexdigest(),
+             'fixture_hashes': {'benchmark/korean.json': hashlib.sha256((root / 'benchmark/korean.json').read_bytes()).hexdigest()},
+             'runner_hash': hashlib.sha256(Path(__file__).read_bytes()).hexdigest()}
+    receipt = evidence.build(kind='unit', run_id=uuid.uuid4().hex, cases=cases, prov=prov,
+                             started=started, finished=time.time(), extra=extra)
+    return evidence.atomic_write(receipt, root / '.lab/receipts')
 
 
 class RecordedResult(unittest.TextTestResult):
@@ -49,17 +90,6 @@ def test_report(result, args):
                 "test_browser.BrowserIntegration.test_edge",
             }
         )
-    if args.ultron:
-        required.update(
-            "test_layout.WindowsLayout.test_" + name
-            for name in ("app", "desk", "approval")
-        )
-        required.add("test_guide.OpenUltron.test_ultron_panel")
-        required.add("test_memory.MemoryTests.test_explicit_round_trip_and_forget")
-        required.add("test_workflow.WorkflowTests.test_demo")
-        required.add("test_workflow_red.RedWorkflow.test_13_no_retry")
-        required.add("test_workflow_red.RedWorkflow.test_14_late_result")
-        required.add("test_workflow_red.RedWorkflow.test_19_next_requires_preview")
     missing = required - result.passed_ids
     return {
         "timestamp": int(time.time()),
@@ -72,9 +102,10 @@ def test_report(result, args):
         "required_not_passed": sorted(missing),
         "live": args.live,
         "browsers": args.browsers,
-        "ultron": args.ultron,
+        "hud_live": args.hud_live,
         "model": args.model,
         "executed": sorted(result.executed),
+        "passed_ids": sorted(result.passed_ids),
         "passed": result.wasSuccessful()
         and not result.expectedFailures
         and not missing,
@@ -229,11 +260,10 @@ def main():
     parser.add_argument(
         "--live", action="store_true", help="move mouse on native practice window"
     )
-    parser.add_argument(
-        "--ultron",
-        action="store_true",
-        help="run OpenUltron panel and click practice checkbox",
-    )
+    parser.add_argument("--hud-live", action="store_true", help="team lead only: serial HUD practice tests")
+    parser.add_argument("--hud-ui", action="store_true", help="QA headless HUD checks")
+    parser.add_argument("--tier", choices=['smoke','daily','full'], default='smoke')
+    parser.add_argument("--models", default='qwen-l40s,claude-sonnet,codex-local')
     parser.add_argument(
         "--browsers",
         action="store_true",
@@ -248,12 +278,13 @@ def main():
     root = Path(__file__).resolve().parents[1]
     os.chdir(root)
     os.environ["CUEGLIDE_LIVE_TEST"] = "1" if args.live else "0"
-    os.environ["CUEGLIDE_ULTRON_TEST"] = "1" if args.ultron else "0"
     os.environ["CUEGLIDE_BROWSER_TEST"] = "1" if args.browsers else "0"
-    if args.ultron:
-        os.environ["DOKKAEBI_LAYOUT_TEST"] = "1"
+    from . import evidence
+    started = time.time()
+    shared_provenance = evidence.provenance(root)
     provenance = revision()
     suite = unittest.defaultTestLoader.discover("tests")
+    expected = list(suite_ids(suite))
     result = unittest.TextTestRunner(verbosity=2, resultclass=RecordedResult).run(suite)
     report = test_report(result, args)
     report.update(provenance)
@@ -262,11 +293,19 @@ def main():
             os.environ.get("CUEGLIDE_MODEL", "").encode()
         ).hexdigest()
         report["passed"] = evaluate_models(report) and report["passed"]
+    if args.hud_live:
+        from .hud_live import run
+        report["passed"] = run(tier=args.tier, models=args.models.split(','))["passed"] and report["passed"]
+    if args.hud_ui:
+        from .hud_ui import run as run_ui
+        ui_report = run_ui()
+        report["passed"] = ui_report.get("passed") is True and report["passed"]
     passed = report["passed"]
     folder = Path(".lab/receipts")
     folder.mkdir(parents=True, exist_ok=True)
     out = folder / f"run-{time.time_ns()}.json"
-    out.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    report['evidence_ref'] = str(save_unit_evidence(report, expected, shared_provenance, started, root).relative_to(root)).replace('\\', '/')
+    atomic_json(out, report)
     print(out, "PASS" if passed else "FAIL")
     return 0 if passed else 1
 

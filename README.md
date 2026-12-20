@@ -1,74 +1,127 @@
-# 도깨비 · DOKKAEBI (CueGlide)
+[English](README.md) · [한국어](README.ko.md) · [日本語](README.ja.md) · [简体中文](README.zh.md)
 
-**[한국어 사용법과 OpenUltron 실행](README.ko.md)** · [Licenses](docs/licensing.md) · [Korean benchmark](docs/korean-results.md)
+# 도깨비 · DOKKAEBI
 
-**Find a control in a Windows app. See where it is. Decide whether to click.**
 
-[한국어 안내](README.ko.md) · [Try the practice window](#try-it) · [Pointer comparison](docs/comparison.md) · [Design notes](docs/guide.md)
+### Your words. Your Windows. Your control.
 
-![Illustration of Guide and Act on a fictional settings window](docs/cueglide.svg)
+[![Build installers](https://github.com/kangnam84/CueGlide/actions/workflows/release.yml/badge.svg)](https://github.com/kangnam84/CueGlide/actions/workflows/release.yml) [![Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE) ![Windows 10/11](https://img.shields.io/badge/platform-Windows_10%2F11-0078D4) ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB) ![Local first](https://img.shields.io/badge/local--first-38D6FF)
 
-CueGlide draws a mint outline around a named button, tab or link in an existing window. Your mouse stays put. Want help clicking it? Choose **실행 준비**, inspect the violet outline, then confirm one left click within 15 seconds.
+![Dokkaebi HUD demo](docs/assets/hud-hero.png)
 
-**Windows desktop preview · English and Korean · No account or model needed for Find**
+> Korean-first Windows assistance in a blue HUD. HUD 2.0 is an integration preview. Images show synthetic demo approvals, activity and telemetry, not measured performance or real desktop actions.
 
-## OpenUltron guide mode
+## Why Dokkaebi?
 
-Run `Dokkaebi.cmd "D:\Apps\OpenUltron"` with a trusted installation containing its own .venv, Tk and uiautomation. The launcher imports the installed brain and routes its reply events to the native guide panel in this process only. The original HUD, Pilot, voice and automatic tool execution stay outside this mode. The standalone demo below uses the same panel without the host.
+- **Speak, then keep going.** Context-aware Windows actions with UIA and vision grounding.
+- **Approval tiers.** Ask/Auto, narrowly scoped remembered approvals and frequency-based auto-allow for eligible actions; sensitive actions keep their gates.
+- **Long-running tasks.** Unlimited steps by default, explicit stop reasons, administrator caps and no-progress safeguards.
+- **Sessions that roll forward.** Automatic context-threshold handoffs, summaries and restored history; restored records never grant approval.
+- **Stay out of the way.** Mini mode expands for approvals, errors and handoffs.
+- **Bring your provider.** Register endpoints or local ACP agents; no built-in deployment host required. ACP currently returns text and does not execute delegated tools.
+- **Account pool.** Manage registered subscription accounts and selection strategy; provider authentication and terms still apply.
+- **Verify while typing.** Continuous screen-state checks during input, plus post-action checks.
+- **Multi-Dokkaebi Council.** Optional guardian, executor and coordinator review; roles may share one model and are not independent safety guarantees.
+- **Four UI languages.** Korean, English, Japanese and Simplified Chinese. Voice support depends on the browser.
 
-## Try it
 
-On Windows 10/11 with Python 3.11–3.13 and Tk, [download the source](https://github.com/kangnam84/CueGlide/archive/refs/heads/main.zip), extract it, and double-click **Start.cmd**. The launcher creates a project-local environment on first run and installs the Windows UI Automation dependency from PyPI. Or use PowerShell in the extracted folder.
+## Three moments, one conversation
 
-```powershell
-py -3 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install .
-.\.venv\Scripts\python.exe -m cueglide
-```
+“크롬 열어줘” (open Chrome) → review approval → “거기서 주소창 찾아줘” (find its address bar) → “거기 눌러” (click it). Screenshots replay synthetic events illustrating the intended workflow.
 
-1. Click **연습 시작**. A separate window opens with a disposable **Appearance / 모양** checkbox.
-2. Check the mint outline. The checkbox should still be empty. Move the two windows apart if they overlap.
-3. Choose **실행 준비** and press **Esc** in CueGlide. Nothing should change.
-4. Choose **위치 찾기** again to refresh the cancelled selection, then **실행 준비** and **1회 클릭**. Watch the checkbox change.
+1. **HUD**
 
-To try your own app, leave it visible, choose **창 목록 새로고침**, pick its window, and enter a whole button name or supported alias. **위치 찾기** with an empty field lists accessible controls. Select a row to highlight it. Duplicate labels stay separate.
+![HUD demo](docs/assets/hud-hero.png)
 
-Press **Enter** to send your message and up to eight prior messages to the configured endpoint without a modal prompt. Shift+Enter inserts a newline. Open **마우스 안내** for on-screen guidance. Type **크롬 열어줘** or **엣지 열어줘** and approve the browser action separately within 15 seconds. Only a verified foreground browser counts as success.
+2. **Ask**
 
-With the optional voice dependencies and DOKKAEBI_VOICE_MODEL set to a local multilingual faster-whisper directory, **음성 입력** captures six seconds into an editable draft. Otherwise it requests Windows dictation (Win+H) after consent. Speech may be sent to Microsoft. Stop dictation and review the text before sending. **마우스 이동** moves the pointer to the previewed control without clicking. Hover may open menus. Search again to prepare a separate click.
+![Approval demo](docs/assets/hud-approval.png)
 
-## Task desk
+3. **Context / activity / telemetry**
 
-Open **연습 시작** (Practice), then **작업과 대화** (Tasks and chat). Select **예시** and **계획 확인** to preview two checkbox goals. Each click requires a new 15-second approval. The desk checks the result before showing the next target. If evidence is missing, use **화면 재확인** to observe again without repeating input. The desk also supports text chat, validated plan drafts and explicitly saved notes protected by Windows DPAPI. [Korean walkthrough](README.ko.md#작업과-대화)
+![Activity demo](docs/assets/hud-telemetry.png)
 
-## Ask a local model
+## Quick start
 
-For a question like “Where do I change the theme?”, configure an OpenAI-compatible chat endpoint such as vLLM. Replace these examples with your base URL and served model name.
-
-```powershell
-$env:CUEGLIDE_BASE_URL = "http://127.0.0.1:8000/v1"
-$env:CUEGLIDE_MODEL = "your-served-model"
-.\.venv\Scripts\python.exe -m cueglide
-```
-
-Use **모델로 찾기** and review the destination. If required, supply `CUEGLIDE_API_KEY` via your environment. **위치 찾기** runs locally. **모델로 찾기** sends your question and up to 100 control names and roles from the selected window after confirmation. Labels may include private text. Use a trusted endpoint and HTTPS for remote servers. The model can nominate one existing index. It cannot supply coordinates, scripts, or click permissions.
-
-## Limits worth knowing
-
-- A task can contain up to six steps in one window. Typing, dictation and unattended clicks are outside this release.
-- Windows UI Automation must expose a named, enabled control. Custom canvases, elevated apps, hidden tabs and some browser controls may be unavailable. The scan skips password nodes and edit fields except recognized browser toolbar address bars and is bounded to 200 targets.
-- Guide outlines a snapshot. Run Find again after scrolling. Act checks the foreground window, control identity, bounding box and hit point before sending input. A page can still change during a click. Avoid sensitive actions. Checkbox transitions and newly visible expected labels provide limited evidence of progress.
-- Press Esc while CueGlide has focus to clear a preview. Moving the pointer during the final check can also cancel the click.
-
-## Evidence and origins
-
-The [replay](docs/comparison.md) compares specific Windows-MCP and Microsoft UFO input methods on synthetic targets. [Clicky](docs/guide.md) inspired the separate visual guide. [OpenUltron](https://github.com/codeWithNitish01/OpenUltron) inspired the experiment after a Korean browser command got stuck in a confirmation loop. CueGlide uses its own Windows UI Automation adapter. The standalone demo does not require those projects or a browser extension.
+Source checkout: Windows 10/11, Edge, Python 3.11+. Install in your own environment. The optional Dokkaebi.cmd launcher reuses an existing OpenUltron environment.
 
 ```powershell
-.\.venv\Scripts\python.exe -m unittest discover -s tests -v
-.\.venv\Scripts\python.exe benchmark/replay.py
+python -m pip install -e .
+python -m cueglide.hud
 ```
 
-The replay fetches two pinned source files. To exercise a real mouse click on the disposable checkbox, set `CUEGLIDE_LIVE_TEST=1` before running the tests on an unlocked Windows desktop.
+```powershell
+.\Dokkaebi.cmd "C:\path\to\OpenUltron"
+```
 
-**Found a control that is hard to point at?** Share the app version, display scaling, control type and expected result in an issue. Please omit window titles, private screenshots and credentials.
+[Guide →](docs/guide/en.md)
+
+## Models
+
+Register an OpenAI-compatible endpoint (including local vLLM) or a local ACP command in settings. Apply administrator host policy as needed. Model and vision availability depend on the registered provider. [Model integration](docs/models.md).
+
+## Architecture
+
+```mermaid
+flowchart LR
+    HUD[HUD / Edge] <--> Server[Loopback server]
+    Server <--> Agent[Agent / approval / policy]
+    Agent <--> Tools[Tools]
+    Agent <--> Vision[Vision grounding]
+    Tools <--> Overlay[Highlight overlay]
+    Tools <--> UIA[Windows UIA]
+    Vision <--> Screen[Windows screen capture]
+```
+
+## Security & privacy
+
+Local-first is not offline-only. Remote models can receive conversation and screen data. Cloud vision defaults off. Edge voice requires consent and may send audio to Microsoft. The loopback HTTP service checks tokens and request origin; keep its token private. Approval cannot guarantee prevention of every semantic mistake. Cancellation discards late results but does not guarantee provider computation or billing stops.
+
+## Enterprise policy
+
+Example: `%PROGRAMDATA%/Dokkaebi/policy.json`. Administrator fields take precedence. Empty allowlists deny all. Replace the example model host with your approved endpoint.
+
+```json
+{
+  "allowed_apps": ["chrome", "notepad"],
+  "force_ask": true,
+  "allow_auto": false,
+  "voice": false,
+  "cloud_vision": false,
+  "allowed_model_hosts": ["models.example.com"],
+  "audit": true,
+  "max_tool_steps": 6
+}
+```
+
+## Roadmap
+
+The optional [Council](docs/multi-dokkaebi.md) implements review roles. Broader real-app validation and independently configured reviewers remain ongoing work.
+
+## Legacy panel
+
+The earlier Tk panel remains available with `python -m cueglide.hud --legacy`.
+
+## Contributing & license
+
+Contribute reproducible reports and fake-desktop/model tests. Exclude secrets, `.lab` and `*.local.*` from public artifacts. [Apache-2.0](LICENSE) · [NOTICE](NOTICE). OpenUltron is a separately installed host; its source, weights and graphical assets are not bundled. See [attribution and independently implemented references](docs/licensing.md).
+
+## Benchmarks
+
+Held-out synthetic vision: **40/40 hits, p50 323 ms** (323.3445 ms), frozen production schema. Controlled browser pages, not universal desktop accuracy. [Method and limitations](docs/vision-perf.md). The team reported **1,231 passing tests** in its integration run; this is a historical snapshot, not a CI guarantee or a fresh run by this documentation task.
+
+```powershell
+python -m pytest tests -q -p no:asyncio
+# Configured vision endpoint + benchmark Playwright/Pillow environment
+python -c "from benchmark.vision_bench import heldout_bench; heldout_bench()"
+```
+
+## Compare execution modes
+
+| Mode | Approval | Constraints |
+|---|---|---|
+| Ask | Per action / scoped remembered rules | Policy + sensitive-action gates |
+| Auto | Eligible actions proceed | Policy + sensitive-action gates |
+| Council (optional) | Adds role review | Cannot remove required approval |
+
+[Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
