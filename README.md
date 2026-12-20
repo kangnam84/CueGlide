@@ -8,7 +8,7 @@
 
 ![Illustration of Guide and Act on a fictional settings window](docs/cueglide.svg)
 
-CueGlide draws a mint outline around a named button, tab or link in an existing window. Your mouse stays put. Want help clicking it? Choose **Act**, inspect the violet outline, then confirm one left click within 15 seconds.
+CueGlide draws a mint outline around a named button, tab or link in an existing window. Your mouse stays put. Want help clicking it? Choose **실행 준비**, inspect the violet outline, then confirm one left click within 15 seconds.
 
 **Windows desktop preview · English and Korean · No account or model needed for Find**
 
@@ -26,16 +26,16 @@ py -3 -m venv .venv
 .\.venv\Scripts\python.exe -m cueglide
 ```
 
-1. Click **Practice**. A separate window opens with a disposable **Appearance / 모양** checkbox.
+1. Click **연습 시작**. A separate window opens with a disposable **Appearance / 모양** checkbox.
 2. Check the mint outline. The checkbox should still be empty. Move the two windows apart if they overlap.
-3. Choose **Act** and press **Esc** in CueGlide. Nothing should change.
-4. Choose **Find** again to refresh the cancelled selection, then **Act** and **Click once**. Watch the checkbox change.
+3. Choose **실행 준비** and press **Esc** in CueGlide. Nothing should change.
+4. Choose **찾기** again to refresh the cancelled selection, then **실행 준비** and **1회 클릭**. Watch the checkbox change.
 
-To try your own app, leave it visible, choose **새로고침**, pick its window, and enter a whole button name or supported alias. **Find** with an empty field lists accessible controls. Select a row to highlight it. Duplicate labels stay separate.
+To try your own app, leave it visible, choose **창 목록 새로고침**, pick its window, and enter a whole button name or supported alias. **찾기** with an empty field lists accessible controls. Select a row to highlight it. Duplicate labels stay separate.
 
 ## Task desk
 
-Open **연습** (Practice), then **작업·대화** (Tasks and chat). Select **예시** and **계획 확인** to preview two checkbox goals. Each click requires a new 15-second approval. The desk checks the result before showing the next target. If evidence is missing, use **화면 재확인** to observe again without repeating input. The desk also supports text chat, validated plan drafts and explicitly saved notes protected by Windows DPAPI. [Korean walkthrough](README.ko.md#작업대화)
+Open **연습 시작** (Practice), then **작업과 대화** (Tasks and chat). Select **예시** and **계획 확인** to preview two checkbox goals. Each click requires a new 15-second approval. The desk checks the result before showing the next target. If evidence is missing, use **화면 재확인** to observe again without repeating input. The desk also supports text chat, validated plan drafts and explicitly saved notes protected by Windows DPAPI. [Korean walkthrough](README.ko.md#작업과-대화)
 
 ## Ask a local model
 
@@ -47,7 +47,7 @@ $env:CUEGLIDE_MODEL = "your-served-model"
 .\.venv\Scripts\python.exe -m cueglide
 ```
 
-Use **Ask AI** and review the destination. If required, supply `CUEGLIDE_API_KEY` via your environment. **Find** runs locally. **Ask AI** sends your question and up to 100 control names and roles from the selected window after confirmation. Labels may include private text. Use a trusted endpoint and HTTPS for remote servers. The model can nominate one existing index. It cannot supply coordinates, scripts, or click permissions.
+Use **모델로 찾기** and review the destination. If required, supply `CUEGLIDE_API_KEY` via your environment. **찾기** runs locally. **모델로 찾기** sends your question and up to 100 control names and roles from the selected window after confirmation. Labels may include private text. Use a trusted endpoint and HTTPS for remote servers. The model can nominate one existing index. It cannot supply coordinates, scripts, or click permissions.
 
 ## Limits worth knowing
 

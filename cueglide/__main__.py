@@ -12,12 +12,10 @@ from . import planner, windows
 from .core import Pending
 from .dokkaebi import blocked
 from .guidance import ERROR, Guidance, guide
+from .surface import brief
 
 INK = "#101522"
-PANEL = "#1e2739"
 MINT = "#63edc1"
-TEXT = "#f1f5ff"
-DIM = "#b3c1da"
 VIOLET = "#c4afff"
 FONT = "Malgun Gothic"
 
@@ -69,113 +67,158 @@ class App:
         self.epoch = 0
         self.timer = None
         root.title("도깨비 · " + ("OpenUltron" if ask is not guide else "CueGlide"))
-        root.configure(bg=INK, padx=24, pady=20)
-        root.geometry("485x570")
-        root.minsize(460, 540)
+        from .surface import BLUE, BORDER, INK, MUTED, WHITE, button, caption, shell
+
         root.bind("<Escape>", lambda e: self.cancel())
         self.status = tk.StringVar()
         self.query = tk.StringVar()
+        body, rail = shell(root, "화면 안내", self.workspace, self.refresh)
+        caption(rail, "처음 사용하시나요?", 14, WHITE, True).pack(fill="x")
+        caption(
+            rail, "연습 창에서 안전하게\n위치 표시를 체험하세요.", 13, "#C6D9F5"
+        ).pack(fill="x", pady=(7, 14))
+        button(rail, "연습 시작", self.practice).pack(fill="x")
+        caption(
+            rail,
+            "OpenUltron 연결" if ask is not guide else "독립 실행",
+            13,
+            "#A2CFFF",
+            True,
+        ).pack(side="bottom", fill="x")
 
-        def row():
-            bar = tk.Frame(root, bg=INK)
-            bar.pack(fill="x", pady=5)
-            return bar
-
-        def label(parent, text, color=DIM, size=10):
-            tk.Label(
-                parent, text=text, font=(FONT, size, "bold"), fg=color, bg=INK
-            ).pack(side="left")
-
-        def button(parent, text, command, bg=PANEL, fg=TEXT):
-            widget = tk.Button(
-                parent,
-                text=text,
-                command=command,
-                font=(FONT, 10, "bold"),
-                relief="flat",
-                bg=bg,
-                fg=fg,
-                activebackground=VIOLET,
-                activeforeground=INK,
-                borderwidth=0,
-                padx=10,
-                pady=6,
-                cursor="hand2",
+        def card():
+            box = tk.Frame(
+                body,
+                bg=WHITE,
+                highlightbackground=BORDER,
+                highlightthickness=1,
+                padx=19,
+                pady=15,
             )
-            widget.pack(side="left", padx=(0, 6))
-            return widget
+            box.pack(fill="x", pady=(0, 14))
+            return box
 
-        header = row()
-        label(header, "도깨비     ", MINT, 19)
-        button(header, "Practice · 연습", self.practice)
-        button(header, "새로고침", self.refresh)
-        button(header, "작업·대화", self.workspace, MINT, INK)
-        label(row(), "01    WINDOW    /    대상 창을 선택하세요")
-        self.combo = ttk.Combobox(root, state="readonly", font=(FONT, 11))
-        self.combo.pack(fill="x", ipady=4)
+        box = card()
+        caption(box, "무엇을 찾고 계신가요?", 20, INK, True).pack(fill="x")
+        caption(
+            box,
+            "창을 선택하고 찾을 항목을 입력하세요. 위치만 표시하며 자동으로 클릭하지 않습니다.",
+            14,
+            MUTED,
+        ).pack(fill="x", pady=(4, 15))
+        self.combo = ttk.Combobox(box, state="readonly", font=(FONT, -15))
+        self.combo.pack(fill="x", ipady=3)
         self.combo.bind("<<ComboboxSelected>>", lambda e: self.reset())
-        label(row(), "02    CONTROL    /    버튼 이름 또는 질문")
+        search = tk.Frame(box, bg=WHITE)
+        search.pack(fill="x", pady=(12, 0))
+        button(search, "모델로 찾기", lambda: self.find(True)).pack(side="right")
+        button(search, "찾기", lambda: self.find(False), "primary").pack(
+            side="right", padx=9
+        )
+        field = tk.Frame(
+            search,
+            bg=WHITE,
+            highlightthickness=1,
+            highlightbackground=BORDER,
+            highlightcolor=BLUE,
+        )
+        field.pack(fill="both", expand=True)
         self.entry = tk.Entry(
-            root,
+            field,
             textvariable=self.query,
-            bg=PANEL,
-            fg=TEXT,
-            insertbackground=MINT,
-            font=(FONT, 12),
+            bg=WHITE,
+            fg=INK,
+            insertbackground=BLUE,
+            font=(FONT, -16),
             relief="flat",
         )
-        self.entry.pack(fill="x", ipady=7)
+        self.entry.pack(fill="both", expand=True, padx=10)
+        self.hint = caption(self.entry, "예를 들어 “저장 버튼 어디 있어?”", 15, MUTED)
+        self.hint.bind("<Button-1>", lambda _: self.entry.focus_set())
+        self.entry.bind("<FocusIn>", lambda _: self.hint.place_forget())
+        self.entry.bind("<FocusOut>", lambda _: self.placeholder())
         self.entry.bind("<Return>", lambda e: self.find(False))
         self.query.trace_add("write", lambda *_: self.reset())
-        bar = row()
-        button(bar, "Find · 찾기", lambda: self.find(False), MINT, INK)
-        button(bar, "Ask AI · 모델로 찾기", lambda: self.find(True))
-        label(row(), "03    PREVIEW    /    항목을 선택해 위치 표시")
-        self.list = tk.Listbox(
-            root,
-            exportselection=False,
-            bg=PANEL,
-            fg=TEXT,
-            selectbackground=VIOLET,
-            selectforeground=INK,
-            relief="flat",
-            font=(FONT, 11),
-            height=5,
-            activestyle="none",
+        area = tk.Frame(
+            body,
+            bg=WHITE,
+            highlightbackground=BORDER,
+            highlightthickness=1,
+            padx=19,
+            pady=14,
         )
-        self.list.pack(fill="both", expand=True)
-        self.list.bind("<<ListboxSelect>>", lambda e: self.preview(False))
-        bar = row()
-        button(bar, "Act · 실행 준비", lambda: self.preview(True))
-        self.confirm = button(bar, "Click once · 1회 클릭", self.act, VIOLET, INK)
+        area.pack(fill="both", expand=True)
+        caption(area, "찾은 항목", 16, INK, True).pack(fill="x")
+        actions = tk.Frame(area, bg=WHITE)
+        actions.pack(side="bottom", fill="x", pady=(12, 0))
+        self.prepare = button(actions, "실행 준비", lambda: self.preview(True))
+        self.prepare.pack(side="left")
+        button(actions, "취소  Esc", self.cancel, "quiet").pack(side="left", padx=6)
+        self.confirm = button(actions, "1회 클릭", self.act, "danger")
         self.confirm.configure(takefocus=False)
         self.confirm.bind("<Key>", lambda _: "break")
-        button(bar, "Esc · 취소", self.cancel)
         tk.Label(
-            root,
+            area,
             textvariable=self.status,
-            fg=MINT,
-            bg=INK,
-            font=(FONT, 10),
+            fg="#164997",
+            bg="#EDF5FF",
+            font=(FONT, -14),
             anchor="w",
             justify="left",
-            wraplength=415,
+            wraplength=610,
             height=3,
-        ).pack(fill="x")
+            padx=14,
+        ).pack(side="bottom", fill="x")
+        results = tk.Frame(area, bg=WHITE)
+        results.pack(fill="both", expand=True, pady=10)
+        self.list = tk.Listbox(
+            results,
+            exportselection=False,
+            bg=WHITE,
+            fg=INK,
+            selectbackground="#DFEDFF",
+            selectforeground="#103DA0",
+            relief="flat",
+            bd=0,
+            highlightthickness=0,
+            font=(FONT, -16),
+            height=3,
+            activestyle="none",
+        )
+        scroll = ttk.Scrollbar(results, command=self.list.yview)
+        self.list.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        self.list.pack(fill="both", expand=True)
+        self.empty = caption(
+            results, "검색 결과에서 항목을 선택하면 위치를 표시합니다.", 14, MUTED
+        )
+        self.list.bind("<<ListboxSelect>>", lambda e: self.preview(False))
         self.refresh()
+
+    def placeholder(self):
+        if self.query.get() or self.root.focus_get() == self.entry:
+            self.hint.place_forget()
+        else:
+            self.hint.place(x=1, rely=0.5, anchor="w")
 
     def _disarm(self):
         self.epoch += 1
         self.ring.hide()
         self.pending.clear()
         self.confirm.configure(state="disabled")
+        self.confirm.pack_forget()
         if self.timer:
             self.root.after_cancel(self.timer)
             self.timer = None
-        self.status.set("대기 중입니다. 창과 찾을 항목을 선택하세요.")
+        self.status.set(
+            "찾기를 누르세요. 입력란을 비우면 창의 전체 항목을 볼 수 있습니다."
+        )
 
     def reset(self):
         self._disarm()
+        self.placeholder()
+        self.empty.place(relx=0.5, rely=0.5, anchor="center")
+        self.prepare.configure(state="disabled")
         self.list.delete(0, "end")
         self.rows = []
 
@@ -202,7 +245,7 @@ class App:
     def refresh(self, practice=False):
         self.reset()
         self.windows = windows.list_windows()
-        self.combo.set("")
+        self.combo.set("안내할 창 선택")
         self.combo["values"] = [f"{title}   ·   {hwnd}" for hwnd, title in self.windows]
         if practice:
             for i, (_, title) in enumerate(self.windows):
@@ -211,7 +254,7 @@ class App:
                     self.query.set("모양")
                     self.find(False)
                     return
-        self.status.set("Choose a window or try Practice · 대상 창 선택 또는 연습")
+        self.status.set("처음이라면 왼쪽의 연습 시작을 눌러 보세요.")
 
     def find(self, ai):
         self.reset()
@@ -244,8 +287,8 @@ class App:
                 )
                 return
             if not askokcancel(
-                "Ask AI",
-                f"Send question and up to 100 control labels to {host}?\n질문과 컨트롤 이름을 이 서버에 보낼까요?",
+                "모델로 찾기",
+                f"{host}에 질문과 최대 100개 항목 이름을 보낼까요?",
             ):
                 return
         if epoch != self.epoch or index != self.combo.current():
@@ -290,8 +333,20 @@ class App:
                 return
             answer = results.get()
             self.rows = answer.rows
+            if self.rows:
+                self.empty.place_forget()
+            roles = {
+                "Button": "버튼",
+                "CheckBox": "체크 상자",
+                "RadioButton": "옵션",
+                "Hyperlink": "링크",
+                "TabItem": "탭",
+                "MenuItem": "메뉴",
+                "ListItem": "목록",
+                "TreeItem": "트리",
+            }
             for t in self.rows:
-                self.list.insert("end", f" {t.role}   {t.label}")
+                self.list.insert("end", f"  {roles.get(t.role, '항목')}     {t.label}")
             self.status.set(answer.text)
             if len(self.rows) == 1 and query:
                 self.list.selection_set(0)
@@ -308,11 +363,13 @@ class App:
             return
         target = self.rows[self.list.curselection()[0]]
         self.ring.show(target, VIOLET if arm else MINT)
+        self.prepare.configure(state="disabled" if arm else "normal")
         if arm:
+            self.confirm.pack(side="right")
             self.pending.arm(self.windows[self.combo.current()][0], target)
             self.confirm.configure(state="normal")
             self.status.set(
-                "선택한 창과 표시 위치를 확인하세요.\n15초 안에 1회 클릭을 누르거나 Esc로 취소하세요."
+                f"창  {brief(self.windows[self.combo.current()][1], 16)}    ›    항목  {brief(target.label, 17)}\n15초 안에 1회 클릭을 누르거나 Esc로 취소하세요."
             )
         else:
             self.status.set(

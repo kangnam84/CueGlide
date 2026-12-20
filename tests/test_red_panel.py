@@ -55,6 +55,10 @@ class RedPanel(unittest.TestCase):
             Entry=Mock(),
             Frame=Mock(),
         )
+        self.enterContext(
+            patch("cueglide.surface.shell", return_value=(Mock(), Mock()))
+        )
+        self.enterContext(patch("cueglide.surface.tk", tk))
         self.root = Mock()
         self.timers = {}
         self.root.after.side_effect = self.schedule

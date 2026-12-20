@@ -50,6 +50,10 @@ def test_report(result, args):
             }
         )
     if args.ultron:
+        required.update(
+            "test_layout.WindowsLayout.test_" + name
+            for name in ("app", "desk", "approval")
+        )
         required.add("test_guide.OpenUltron.test_ultron_panel")
         required.add("test_memory.MemoryTests.test_explicit_round_trip_and_forget")
         required.add("test_workflow.WorkflowTests.test_demo")
@@ -246,6 +250,8 @@ def main():
     os.environ["CUEGLIDE_LIVE_TEST"] = "1" if args.live else "0"
     os.environ["CUEGLIDE_ULTRON_TEST"] = "1" if args.ultron else "0"
     os.environ["CUEGLIDE_BROWSER_TEST"] = "1" if args.browsers else "0"
+    if args.ultron:
+        os.environ["DOKKAEBI_LAYOUT_TEST"] = "1"
     provenance = revision()
     suite = unittest.defaultTestLoader.discover("tests")
     result = unittest.TextTestRunner(verbosity=2, resultclass=RecordedResult).run(suite)

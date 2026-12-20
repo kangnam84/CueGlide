@@ -10,18 +10,23 @@ from . import planner, windows
 from .core import Pending
 from .guidance import ERROR, Guidance
 from .memory import Memory
+from .surface import (
+    BG,
+    BLUE,
+    BORDER,
+    FONT,
+    INK,
+    MUTED,
+    WHITE,
+    brief,
+    button,
+    caption,
+    shell,
+)
 from .tasks import parse
 from .workflow import Workflow
 
-BG, CARD, FG, MUTED, MINT, LILAC = (
-    "#101522",
-    "#202b40",
-    "#f1f5ff",
-    "#b3c1da",
-    "#63edc1",
-    "#c4afff",
-)
-FONT = "Malgun Gothic"
+MINT, LILAC = "#63edc1", "#c4afff"
 
 
 class Desk:
@@ -38,116 +43,138 @@ class Desk:
         self.observing = False
         self.window = win = tk.Toplevel(app.root)
         win.title("도깨비 · 작업과 대화")
-        win.geometry("575x690")
-        win.minsize(545, 630)
-        win.configure(bg=BG, padx=18, pady=12)
+        body, rail = shell(win, "작업과 대화", self.close, self.refresh)
+        win.geometry(app.root.geometry())
         win.protocol("WM_DELETE_WINDOW", self.close)
         win.bind("<Escape>", lambda _: self.cancel())
 
-        def row():
-            bar = tk.Frame(win, bg=BG)
-            bar.pack(fill="x", pady=4)
-            return bar
+        caption(rail, "저장한 입력", 14, WHITE, True).pack(fill="x", pady=(0, 10))
+        self.names = ttk.Combobox(rail, state="readonly", width=1, font=(FONT, -14))
+        self.names.pack(fill="x", pady=(0, 10))
+        for title, action in (
+            ("입력 저장", self.save),
+            ("불러오기", self.load),
+            ("삭제", self.forget),
+        ):
+            button(rail, title, action).pack(fill="x", pady=3)
 
-        def button(bar, title, fn, accent=None):
-            b = tk.Button(
-                bar,
-                text=title,
-                command=fn,
-                relief="flat",
-                bg=accent or CARD,
-                fg=BG if accent else FG,
-                font=(FONT, 10, "bold"),
-                padx=9,
-                pady=5,
-                takefocus=not accent,
-                cursor="hand2",
+        body.columnconfigure(0, weight=1)
+        body.rowconfigure(1, weight=1)
+        body.rowconfigure(2, weight=1)
+
+        def card(row):
+            frame = tk.Frame(
+                body,
+                bg=WHITE,
+                highlightbackground=BORDER,
+                highlightthickness=1,
+                padx=14,
+                pady=8,
             )
-            b.pack(side="left", padx=(0, 6))
-            return b
+            frame.grid(row=row, column=0, sticky="nsew", pady=(8, 0))
+            return frame
 
-        bar = row()
-        tk.Label(
-            bar,
-            text="도깨비   /   작업과 대화",
-            bg=BG,
-            fg=MINT,
-            font=(FONT, 15, "bold"),
-        ).pack(side="left", padx=(0, 14))
-        button(bar, "한 곳 안내", self.close)
-        button(bar, "새로고침", self.refresh)
-        self.combo = ttk.Combobox(win, state="readonly", font=(FONT, 11))
-        self.combo.pack(fill="x", ipady=4)
+        def bar(parent):
+            frame = tk.Frame(parent, bg=parent.cget("bg"))
+            frame.pack(fill="x")
+            return frame
+
+        def scrollable(parent, widget):
+            scroll = ttk.Scrollbar(parent, command=widget.yview)
+            widget.configure(yscrollcommand=scroll.set)
+            scroll.pack(side="right", fill="y")
+            widget.pack(fill="both", expand=True)
+
+        selector = tk.Frame(body, bg=BG)
+        selector.grid(row=0, column=0, sticky="ew")
+        caption(selector, "대상 창", 14, INK, True).pack(side="left", padx=(0, 12))
+        self.combo = ttk.Combobox(selector, state="readonly", font=(FONT, -15))
+        self.combo.pack(fill="x", expand=True)
         self.combo.bind("<<ComboboxSelected>>", lambda _: self.cancel())
-        self.text = tk.StringVar()
-        self.entry = tk.Entry(
-            win,
-            textvariable=self.text,
-            bg=CARD,
-            fg=FG,
-            insertbackground=MINT,
-            relief="flat",
-            font=(FONT, 12),
-        )
-        self.entry.pack(fill="x", ipady=9, pady=(12, 5))
-        self.entry.bind("<Return>", lambda _: self.plan())
-        self.text.trace_add("write", lambda *_: self.cancel())
-        bar = row()
-        button(bar, "계획 확인", self.plan, MINT)
-        button(bar, "화면 재확인", self.scan)
-        button(bar, "대화", self.chat)
-        button(bar, "AI 계획 초안", lambda: self.chat(True))
-        button(bar, "예시", lambda: self.text.set("모양 켜고 알림 켜 줘"))
-        self.steps = tk.Listbox(
-            win,
-            bg=CARD,
-            fg=FG,
-            font=(FONT, 10),
-            height=6,
-            relief="flat",
-            activestyle="none",
-            selectbackground=CARD,
-            selectforeground=FG,
-        )
-        self.steps.pack(fill="x", pady=5)
-        bar = row()
-        self.arm_btn = button(bar, "실행 준비", self.arm)
-        self.confirm = button(bar, "이 단계 1회 클릭", self.act, LILAC)
-        self.confirm.bind("<Key>", lambda _: "break")
-        button(bar, "남은 단계 수정", self.revise)
-        button(bar, "취소", self.cancel)
-        self.status = tk.StringVar()
-        tk.Label(
-            win,
-            textvariable=self.status,
-            font=(FONT, 10, "bold"),
-            bg=BG,
-            fg=MINT,
-            justify="left",
-            anchor="w",
-            wraplength=500,
-            height=3,
-        ).pack(fill="x")
+
+        conversation = card(1)
+        heading = bar(conversation)
+        caption(heading, "대화 기록", 16, INK, True).pack(side="left")
+        button(heading, "대화 지우기", self.clear, "quiet").pack(side="right")
         self.log = tk.Text(
-            win,
-            bg=CARD,
-            fg=FG,
-            font=(FONT, 10),
-            height=5,
+            conversation,
+            bg=WHITE,
+            fg=INK,
+            font=(FONT, -14),
+            height=2,
+            width=1,
             wrap="word",
             state="disabled",
-            padx=10,
-            pady=6,
             relief="flat",
+            bd=0,
+            padx=2,
+            pady=2,
         )
-        self.log.pack(fill="both", expand=True, pady=5)
-        bar = row()
-        self.names = ttk.Combobox(bar, state="readonly", width=14)
-        self.names.pack(side="left", padx=(0, 6))
-        button(bar, "입력 저장", self.save)
-        button(bar, "불러오기", self.load)
-        button(bar, "삭제", self.forget)
-        button(bar, "대화 지우기", self.clear)
+        scrollable(conversation, self.log)
+
+        plan = card(2)
+        caption(plan, "작업 단계", 16, INK, True).pack(fill="x", pady=(0, 4))
+        actions = tk.Frame(plan, bg=WHITE)
+        actions.pack(side="bottom", fill="x")
+        self.arm_btn = button(actions, "실행 준비", self.arm)
+        self.arm_btn.pack(side="left")
+        for title, action in (
+            ("화면 재확인", self.scan),
+            ("남은 단계 수정", self.revise),
+            ("취소", self.cancel),
+        ):
+            button(actions, title, action).pack(side="left", padx=(6, 0))
+        self.confirm = button(actions, "이 단계 1회 클릭", self.act, "danger")
+        self.confirm.configure(takefocus=False, state="disabled")
+        self.confirm.bind("<Key>", lambda _: "break")
+        self.status = tk.StringVar()
+        status = caption(plan, "", 14, BLUE, True)
+        status.configure(
+            textvariable=self.status, justify="left", wraplength=620, height=2
+        )
+        status.pack(side="bottom", fill="x", pady=4)
+        listing = tk.Frame(plan, bg=WHITE)
+        listing.pack(fill="both", expand=True)
+        self.steps = tk.Listbox(
+            listing,
+            bg=WHITE,
+            fg=INK,
+            font=(FONT, -14),
+            height=2,
+            width=1,
+            relief="flat",
+            bd=0,
+            activestyle="none",
+            selectbackground=BG,
+            selectforeground=INK,
+        )
+        scrollable(listing, self.steps)
+
+        composer = card(3)
+        caption(composer, "작업 또는 질문", 16, INK, True).pack(fill="x")
+        self.text = tk.StringVar()
+        self.entry = tk.Entry(
+            composer,
+            textvariable=self.text,
+            bg=BG,
+            fg=INK,
+            insertbackground=BLUE,
+            relief="flat",
+            font=(FONT, -16),
+            highlightthickness=1,
+            highlightbackground=BORDER,
+            highlightcolor=BLUE,
+        )
+        self.entry.pack(fill="x", ipady=6, pady=7)
+        self.entry.bind("<Return>", lambda _: self.plan())
+        self.text.trace_add("write", lambda *_: self.cancel())
+        controls = bar(composer)
+        button(controls, "계획 확인", self.plan, "primary").pack(side="left")
+        button(controls, "대화", self.chat).pack(side="left", padx=6)
+        button(controls, "AI 계획 초안", lambda: self.chat(True)).pack(side="left")
+        button(
+            controls, "예시", lambda: self.text.set("모양 켜고 알림 켜 줘"), "quiet"
+        ).pack(side="right")
         self.refresh()
         idx = app.combo.current()
         if idx >= 0:
@@ -180,6 +207,7 @@ class Desk:
         self.target = None
         self.arm_btn.configure(state="disabled")
         self.confirm.configure(state="disabled")
+        self.confirm.pack_forget()
         if self.timer:
             self.window.after_cancel(self.timer)
             self.timer = None
@@ -193,13 +221,14 @@ class Desk:
 
     def close(self):
         self.cancel()
+        self.app.root.geometry(self.window.geometry())
         self.window.destroy()
         self.app.root.deiconify()
 
     def refresh(self):
         self.cancel()
         self.windows = windows.list_windows()
-        self.combo.set("")
+        self.combo.set("작업할 창 선택  ·  대화만 할 때는 선택하지 않아도 됩니다")
         self.combo["values"] = [f"{title} · {hwnd}" for hwnd, title in self.windows]
 
     def run(self, query, work, accept, timeout=12):
@@ -268,7 +297,9 @@ class Desk:
             if step.expect:
                 detail += f" → {step.expect} 등장 확인"
             self.steps.insert("end", f"  {prefix}   {i + 1}.  {step.query}{detail}")
-            self.steps.itemconfigure(i, fg=MINT if i == self.flow.index else MUTED)
+            self.steps.itemconfigure(i, fg=BLUE if i == self.flow.index else MUTED)
+        if not self.flow.done:
+            self.steps.see(self.flow.index)
 
     def revise(self):
         if not self.flow or self.flow.done or self.observing:
@@ -372,9 +403,13 @@ class Desk:
         self.app.ring.show(target, LILAC)
         self.pending.arm(self.hwnd, target)
         self.confirm.configure(state="normal")
+        self.confirm.pack(side="right")
         self.timer = self.window.after(15000, self.expire)
+
+        title = self.windows[self.combo.current()][1]
         self.status.set(
-            f"{self.flow.index + 1}단계 · {self.flow.current.query} 위치를 확인하고 15초 내 한 번만 승인하세요."
+            f"{self.flow.index + 1}단계 · 15초 내 1회 승인  |  창 {self.hwnd} · {brief(title, 18)}\n"
+            f"항목 · {brief(target.label, 23)}  |  보라색 테두리를 확인하세요."
         )
 
     def act(self):
@@ -492,6 +527,13 @@ class Desk:
         self.run(text, work, accept, timeout=32)
 
     def clear(self):
+        if not messagebox.askyesno(
+            "대화 지우기",
+            "현재 작업 계획과 클릭 승인이 취소됩니다. 대화 기록을 지울까요? 저장한 입력은 유지됩니다.",
+            parent=self.window,
+            default="no",
+        ):
+            return
         self.cancel()
         self.memory.clear_chat()
         self.log.configure(state="normal")
