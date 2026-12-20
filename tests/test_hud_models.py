@@ -25,6 +25,7 @@ def settings(**updates):
 def isolated(monkeypatch,tmp_path):
     monkeypatch.setattr(m,'_home',lambda:tmp_path)
     monkeypatch.setattr(m,'_catalog_cache',{})
+    monkeypatch.setattr(m,'_catalog_credentials',{})
     monkeypatch.setattr(m,'_context_windows',{})
     monkeypatch.setattr(m,'_http_pool',{})
     monkeypatch.delenv('DOKKAEBI_ALLOW_CLAUDE_CLI',raising=False)
@@ -476,3 +477,90 @@ def test_gemini_catalog_paging_rank_prices_and_refresh(monkeypatch):
     assert all(not r.available and r.reason=='최신 모델 단가 검증 필요' for r in m.registry(settings={}))
     with pytest.raises(m.ModelError) as error:m._config('gemini-hydrogen')
     assert error.value.code=='spend'
+
+
+@pytest.mark.parametrize('empty',[{},[],None])
+def test_catalog_rejects_empty_success_and_retries(monkeypatch,caplog,empty):
+    clock=[1000];calls=[]
+    monkeypatch.setattr(m.time,'time',lambda:clock[0])
+    def fetch(*args):calls.append(1);return empty
+    monkeypatch.setattr(m,'_provider_catalog',fetch)
+    assert m._catalog('codex')=={}
+    assert m._catalog_cache['codex']['error_code']=='empty_catalog'
+    assert 'updated' not in m._catalog_cache['codex']
+    clock[0]+=59
+    assert m._catalog('codex')=={} and len(calls)==1
+    clock[0]+=1
+    assert m._catalog('codex')=={} and len(calls)==2
+    assert 'code=empty_catalog' in caplog.text
+
+
+def test_catalog_failure_preserves_good_then_retries_and_key_change(monkeypatch,caplog,tmp_path):
+    clock=[1000];key=['fixture-key-one'];calls=[]
+    monkeypatch.setattr(m.time,'time',lambda:clock[0])
+    monkeypatch.setattr(m,'_gemini_key',lambda:key[0])
+    good={'hydrogen':{'id':'gemini-4-hydrogen'}}
+    def fetch(*args):
+        calls.append(1)
+        if len(calls)==2:raise m.ModelError('sensitive-provider-body fixture-key-one',code='auth')
+        return good
+    monkeypatch.setattr(m,'_provider_catalog',fetch)
+    assert m._catalog('gemini')==good
+    clock[0]+=86400
+    assert m._catalog('gemini')==good
+    assert m._catalog_cache['gemini']['updated']==1000
+    assert m._catalog_cache['gemini']['error_code']=='auth'
+    assert m._catalog('gemini')==good and len(calls)==2
+    key[0]='fixture-key-two'
+    assert m._catalog('gemini')==good and len(calls)==3
+    assert 'error_code' not in m._catalog_cache['gemini']
+    persisted=(tmp_path/'model-catalog.json').read_text()
+    assert 'fixture-key' not in persisted+caplog.text
+    assert 'sensitive-provider-body' not in persisted+caplog.text
+    assert 'code=auth' in caplog.text
+
+
+@pytest.mark.parametrize('empty',[{},[]])
+def test_server_model_list_registered_endpoint_repairs_empty_gemini_cache(monkeypatch,tmp_path,empty):
+    from cueglide.hud.server import HUDServer
+    monkeypatch.setattr(m,'_gemini_key',lambda:'fixture-key')
+    monkeypatch.setattr(m,'_provider_catalog',_real_provider_catalog)
+    # Reproduce the real HUD method and kwargs without starting desktop workers.
+    server=object.__new__(HUDServer)
+    server.lock=threading.RLock()
+    server.policy=Policy(audit=False)
+    server.settings_path=tmp_path/'settings.json'
+    server.settings_path.write_text(json.dumps(settings()),encoding='utf-8')
+    server.secrets_store=SimpleNamespace(get=lambda _:None)
+    before=server.settings_path.read_bytes()
+    (tmp_path/'model-catalog.json').write_text(json.dumps({'gemini':{
+        'updated':m.time.time(),'attempted':m.time.time(),'models':empty}}))
+    seen=[]
+    def request(url,key,payload=None,timeout=3,policy=None):
+        m._check_host(url,policy)
+        seen.append(url)
+        if 'generativelanguage.googleapis.com' in url:
+            return {'models':[{'name':'models/gemini-4-'+family,
+                              'supportedGenerationMethods':['generateContent']}
+                             for family in ('hydrogen','carbon')]}
+        return {'data':[{'id':'qwen-test'}]}
+    monkeypatch.setattr(m,'_request',request)
+    rows={r['id']:r for r in server.model_list()}
+    assert rows['gemini-hydrogen']['available'] and rows['gemini-carbon']['available']
+    assert rows['test-server']['available']
+    assert any('pageSize=1000' in url for url in seen)
+    assert server.settings_path.read_bytes()==before
+    assert isinstance(json.loads((tmp_path/'model-catalog.json').read_text())['gemini']['models'],dict)
+
+
+def test_gemini_explicit_admin_hosts_are_not_extended(monkeypatch):
+    monkeypatch.setattr(m,'_gemini_key',lambda:'fixture-key')
+    monkeypatch.setattr(m,'_provider_catalog',_real_provider_catalog)
+    policy=Policy(allowed_model_hosts=('vllm.example.invalid',))
+    def request(url,key,payload=None,timeout=3,policy=None):
+        m._check_host(url,policy)
+        return {'data':[{'id':'qwen-test'}]}
+    monkeypatch.setattr(m,'_request',request)
+    rows=m.registry(policy=policy,settings=settings())
+    assert not next(r for r in rows if r.id=='gemini-hydrogen').available
+    assert m._catalog_cache['gemini']['error_code']=='host_not_allowed'

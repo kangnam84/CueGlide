@@ -118,3 +118,25 @@ python -m pytest tests/test_hud_models.py -q -p no:asyncio
 64 passed in 1.20s
 ```
 New fake-HTTP assertions cover native header, compatible chat header, no key in URL, page size/pagination, tier filtering, forced refresh and unpriced-ID denial.
+
+## Empty catalogue recovery and server-path regression
+The real stored Gemini entry was an empty dict with no error code. Replaying HUDServer.model_list with its exact kwargs (policy, subscriptions, settings(for_models=True), secret_getter) against a temporary catalogue and read-only user settings successfully listed Hydrogen and Carbon. Registered-endpoint probes were faked; Gemini discovery was real. The settings-derived-host hypothesis did not reproduce: the loaded administrator host list was unspecified, so the cloud host was correctly permitted.
+
+Production _provider_catalog raises on an empty result. A separate reproducible contamination path existed in server tests: _provider_catalog was mocked to return {}, while _home and the catalogue cache were not isolated. The old cache accepted that empty response as a fresh success and wrote it to the user profile. This explains the observed shape and stale-cache behaviour; the historical writer is not independently attributable from that file alone. CORE has now isolated the server fixture's catalogue storage and key lookup.
+
+_catalog now validates loaded and fetched catalogues. A legacy empty success is retried immediately; empty/invalid fetch results are failures, never fresh successes. Failure preserves the last good list and successful update timestamp, records error_code, and retries on the next access after 60 seconds. Explicit refresh bypasses backoff. Gemini key changes bypass backoff as well: a SHA-256 fingerprint is held only in memory, never persisted or logged; the first access in each process also verifies the current key. Successful discovery retains the 24-hour refresh period. Logs contain only an allowlisted provider and fixed error code (including auth, empty_catalog, host_not_allowed), never exception text, URLs, response bodies or credentials. Administrator host restrictions remain exact.
+
+Regression coverage in tests/test_hud_models.py uses the actual HUDServer.model_list and settings reader with a registered synthetic endpoint, fake Gemini HTTP and a poisoned cache ({} and []). Both Hydrogen and Carbon must be available without force-refresh. Other tests cover empty-result rejection, 60-second backoff, preservation of last good data, immediate key-change recovery, secret-free logs/cache, and explicit administrator host denial. No real HUD interaction or paid generation was performed in this round.
+
+Verification command and raw final line (after CORE test isolation):
+```text
+python -m pytest tests/test_hud_models.py tests/test_hud_server.py -q -p no:asyncio
+167 passed in 41.73s
+```
+Model-only run before adding the specific host-denial code:
+```text
+python -m pytest tests/test_hud_models.py -q -p no:asyncio
+.......................................................................  [100%]
+71 passed in 2.36s
+```
+MODELS changed only models.py, test_hud_models.py and this document. The remaining live integration step belongs to the lead: restart the HUD so the corrected cache loader repairs the empty success entry automatically. No manual cache deletion or user settings edit is needed.

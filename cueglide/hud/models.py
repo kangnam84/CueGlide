@@ -14,6 +14,8 @@ import threading
 import time
 import http.client
 import math
+import hashlib
+import logging
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
@@ -256,7 +258,7 @@ allowed_hosts = _allowed_hosts
 def _check_host(url, policy=None):
     allowed = _allowed_hosts(policy)
     if 'none' in allowed:
-        raise ModelError('정책에서 허용하지 않은 모델 호스트')
+        raise ModelError('정책에서 허용하지 않은 모델 호스트', code='host_not_allowed')
     try:
         parsed = urlsplit(url)
         valid = (parsed.scheme in ('http', 'https') and parsed.hostname in allowed
@@ -265,7 +267,7 @@ def _check_host(url, policy=None):
     except (ValueError, TypeError):
         valid = False
     if not valid:
-        raise ModelError('정책에서 허용하지 않은 모델 호스트')
+        raise ModelError('정책에서 허용하지 않은 모델 호스트', code='host_not_allowed')
 
 
 def _auth_headers(url, key):
@@ -471,6 +473,9 @@ def resolve_id(id):
 
 _catalog_cache = {}
 _catalog_lock = threading.RLock()
+_catalog_credentials = {}  # In-memory fingerprints only; never persisted or logged.
+_catalog_logger = logging.getLogger(__name__)
+_CATALOG_RETRY_SECONDS = 60
 
 
 def _version(name):
@@ -519,6 +524,13 @@ def _provider_catalog(provider, policy=None):
     return chosen
 
 
+def _valid_catalog(value):
+    return (isinstance(value, dict) and bool(value)
+            and all(isinstance(family, str) and isinstance(row, dict)
+                    and isinstance(row.get('id'), str) and bool(row['id'])
+                    for family, row in value.items()))
+
+
 def _catalog(provider,policy=None,refresh=False):
     with _catalog_lock:
         if not _catalog_cache:
@@ -527,20 +539,42 @@ def _catalog(provider,policy=None,refresh=False):
                 if isinstance(saved,dict): _catalog_cache.update(saved)
             except (OSError,ValueError): pass
         entry=_catalog_cache.get(provider,{})
+        if not isinstance(entry,dict): entry={}
+        good=entry.get('models',{})
+        if not _valid_catalog(good): good={}
         now=time.time()
-        if refresh or now-entry.get('attempted',0)>=86400:
+        key_changed=False
+        if provider=='gemini':
+            fingerprint=hashlib.sha256(_gemini_key().encode()).digest()
+            key_changed=_catalog_credentials.get(provider)!=fingerprint
+            _catalog_credentials[provider]=fingerprint
+        attempted=entry.get('attempted',0)
+        if not isinstance(attempted,(int,float)) or not math.isfinite(attempted): attempted=0
+        failed=bool(entry.get('error_code'))
+        retry_after=_CATALOG_RETRY_SECONDS if failed else 86400
+        # Legacy empty "success" records must be repaired immediately.
+        if refresh or key_changed or (not good and not failed) or now-attempted>=retry_after:
             try:
                 models=_provider_catalog(provider,policy)
+                if not _valid_catalog(models):
+                    raise ModelError('모델 목록 확인 필요',code='empty_catalog')
                 entry={'updated':now,'attempted':now,'models':models}
-            except (OSError,ValueError,KeyError,ModelError):
-                entry=dict(entry,attempted=now)
+            except (OSError,ValueError,KeyError,TypeError,ModelError) as exc:
+                code=getattr(exc,'code','invalid_catalog')
+                if code not in {'auth','spend','timeout','unavailable','empty_catalog','invalid_catalog','host_not_allowed'}:
+                    code='catalog_failed'
+                entry=dict(entry,attempted=now,models=good,error_code=code)
+                if not good: entry.pop('updated',None)
+                # Never include exception text, URLs, keys, or response bodies.
+                _catalog_logger.warning('model_catalog_refresh_failed provider=%s code=%s',
+                                        provider if provider in FAMILY_RANK else 'unknown',code)
             _catalog_cache[provider]=entry
             try:
                 _home().mkdir(parents=True,exist_ok=True)
                 path=_home()/'model-catalog.json';tmp=path.with_suffix('.tmp')
                 tmp.write_text(json.dumps(_catalog_cache),encoding='utf-8');os.replace(tmp,path)
             except OSError: pass
-        return entry.get('models',{})
+        return entry.get('models',{}) if _valid_catalog(entry.get('models')) else {}
 
 
 def _family_label(provider,family):

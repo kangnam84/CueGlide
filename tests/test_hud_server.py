@@ -5,6 +5,29 @@ import pytest
 from cueglide.hud.server import HUDServer
 
 
+@pytest.fixture(autouse=True)
+def isolated_model_storage(tmp_path, monkeypatch):
+    """Never read credentials or refresh a catalogue in the real user profile."""
+    from cueglide.hud import models
+    home = tmp_path / 'model-home'
+    home.mkdir()
+    monkeypatch.setenv('LOCALAPPDATA', str(tmp_path / 'local-app-data'))
+    monkeypatch.setattr(models, '_home', lambda: home)
+    monkeypatch.setattr(models, '_catalog_cache', {})
+    monkeypatch.setattr(models, '_registry_cache', {})
+    monkeypatch.setattr(models, '_gemini_key', lambda: '')
+    monkeypatch.delenv('DOKKAEBI_GEMINI_KEY', raising=False)
+    monkeypatch.delenv('GEMINI_API_KEY', raising=False)
+
+
+def test_model_catalogue_storage_is_temporary(tmp_path, monkeypatch):
+    from cueglide.hud import models
+    assert models._home().is_relative_to(tmp_path)
+    assert models._catalog_cache == {} and models._registry_cache == {}
+    monkeypatch.setenv('DOKKAEBI_GEMINI_KEY', 'synthetic-key-not-to-use')
+    assert models._gemini_key() == ''
+
+
 class FakeAgent:
     mode = 'ask'
     def __init__(self):
