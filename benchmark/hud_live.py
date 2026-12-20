@@ -660,6 +660,9 @@ class HTTPAdapter:
                 self.events.append((event,data))
                 step_trace['events'].append({'event':event, **{k:data[k] for k in
                     ('name','args','phase','detail_key','detail','label','risk','status') if k in data}})
+                if event=='verify':
+                    step_trace['events'][-1].update({key:data[key] for key in
+                        ('tool','phase','ok','changed','ms','tool_call_id') if key in data})
                 if event=='tool' and 'args' not in data:
                     step_trace['events'][-1].update(args=None,args_reason='not_emitted_by_server')
                 if event=='stream_error':raise RuntimeError('sse_error')

@@ -150,6 +150,28 @@ class Harness(unittest.TestCase):
         self.assertEqual(adapter.last_metrics['tool_calls'],1)
         self.assertIsNone(adapter.last_metrics['model_iterations'])
 
+    def test_verify_trace_preserves_masked_changes_latency_and_call_id(self):
+        from benchmark.hud_live import HTTPAdapter
+        verify={'tool':'type_text','phase':'checkpoint','ok':True,
+                'changed':{'value':'[MASKED]'},'ms':12.75,'tool_call_id':'call-1'}
+        events=[('verify',dict(verify,turn='t',private_extra='do-not-copy')),
+                ('verify',{'turn':'t','phase':'checkpoint'}),
+                ('message',{'turn':'t','text':'done'}),('status',{'status':'idle'})]
+        stream=io.BytesIO(''.join('event: '+kind+'\ndata: '+json.dumps(data)+'\n\n' for kind,data in events).encode())
+        adapter=HTTPAdapter('fake',desktop=Mock())
+        adapter.desktop.read.return_value=[]
+        adapter.initial=[];adapter.observed_rows=[]
+        client=Mock(url='http://127.0.0.1:1',token='synthetic-token')
+        client.opener.open.return_value=stream
+        client.request.return_value=(200,{'turn':'t','ok':True})
+        adapter.client=client
+        adapter.chat('synthetic',2,lambda risk:False)
+        with patch.object(Path,'mkdir'),patch('benchmark.hud_live.atomic_json') as write,redirect_stdout(io.StringIO()):
+            adapter.write_trace({'id':'S01','expect':[],'forbid':[]},{},{})
+        recorded=write.call_args.args[1]['steps'][0]['events']
+        self.assertEqual(recorded[0],dict(event='verify',**verify))
+        self.assertEqual(recorded[1],{'event':'verify','phase':'checkpoint'})
+
     def test_atomic_allow_high_uses_fixed_approve_field(self):
         from benchmark.hud_live import execute_atomic
         spec={'id':'S09','fixture':'canvas.html','mode':'ask','steps':['click'],'expect':[],'forbid':[], 'approve':'allow_high'}

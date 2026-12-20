@@ -527,18 +527,20 @@ class Desktop:
         from cueglide import windows
         from cueglide.dokkaebi import is_address_label
         with auto.UIAutomationInitializerInThread():
-            window=windows._window(hwnd); pending=[auto.ControlFromHandle(hwnd)]; count=0; controls={}; dialogs=[]; url=None
+            window=windows._window(hwnd); pending=[(auto.ControlFromHandle(hwnd),False)]; count=0; controls={}; dialogs=[]; url=None
+            browser=canonical_app(self._image(self._api(),hwnd)) in ('chrome','edge')
             while pending and count<2048:
-                node=pending.pop(0); count+=1
+                node,in_document=pending.pop(0); count+=1
+                in_document=in_document or getattr(node,'ControlTypeName','')=='DocumentControl'
                 if _dialog_node(node): dialogs.append(str(getattr(node,'Name','Dialog')))
                 target=windows._target(node,window,page=True)
                 if target is not None:
                     value=None if target.protected else _read_control_text(node)
                     try: toggle=node.GetTogglePattern().ToggleState
                     except Exception: toggle=None
-                    controls[target.key]={'name':target.label,'role':target.role,'rect':target.rect,'value':value,'toggle':toggle}
+                    controls[target.key]={'name':target.label,'role':target.role,'rect':target.rect,'value':value,'toggle':toggle,'document':in_document or not browser}
                     if is_address_label(target.label): url=value
-                try: pending.extend(node.GetChildren())
+                try: pending.extend((child,in_document) for child in node.GetChildren())
                 except Exception: pass
             return {'title':windows._title(hwnd),'url':url,'foreground':self._foreground_belongs(hwnd),'dialogs':dialogs,'controls':controls}
     def navigate(self,url,window=None):
@@ -1241,10 +1243,11 @@ class Tools:
     @staticmethod
     def _verification_diff(before,after,keys):
         changed=[]
-        for field in ('title','url','dialogs'):
+        for field in ('dialogs',):
             if before.get(field)!=after.get(field): changed.append({'title':'창 제목','url':'주소','dialogs':'대화상자'}[field])
         for key in keys:
             old=before.get('controls',{}).get(key); new=after.get('controls',{}).get(key)
+            if old and old.get('document') is False: continue
             if old and (not new or any(old.get(field)!=new.get(field) for field in ('name','role','value','toggle')) or max(abs(a-b) for a,b in zip(old['rect'],new['rect']))>=16): changed.append(old['name'])
         return changed
     def final_verification(self):
@@ -1308,11 +1311,11 @@ class Tools:
                     new_control=after['controls'].get(key,{})
                     if name=='click' and old_control.get('toggle') is not None and new_control.get('toggle')==old_control['toggle']: changed.append(old_control['name'])
                     if key in after['controls']: self._touched.setdefault(hwnd,set()).add(key)
-                if not changed: self._observed[hwnd]=after
+                if not mutating or not changed: self._observed[hwnd]=after
             except PlatformUnavailable: raise
             except Exception: changed=['작업 후 상태 확인 실패']
             self._verify_event('post' if mutating else 'checkpoint',changed,started)
-            if changed: return dict(result,ok=False,say='작업 중 상태가 변경되었습니다. 대상을 다시 확인하세요.',verification_failed=True,changed=changed)
+            if changed and mutating: return dict(result,ok=False,say='작업 중 상태가 변경되었습니다. 대상을 다시 확인하세요.',verification_failed=True,changed=changed)
         return result
     def _legacy_check(self,hwnd):
         changed=[]
@@ -1333,7 +1336,7 @@ class Tools:
         if not capable: changed=['verification_unavailable']
         if changed:
             self._verify_event('pre' if mutating else 'checkpoint',changed,started)
-            if capable or (mutating and self._unverified_mutations): return {'ok':False,'say':'상태 검증이 불가능하거나 마지막 확인 이후 변경되었습니다. 대상을 다시 확인하세요.','key':'server.error.verification_changed' if capable else 'server.error.verification_unavailable','verification_failed':True,'changed':changed}
+            if mutating and (capable or self._unverified_mutations): return {'ok':False,'say':'상태 검증이 불가능하거나 마지막 확인 이후 변경되었습니다. 대상을 다시 확인하세요.','key':'server.error.verification_changed' if capable else 'server.error.verification_unavailable','verification_failed':True,'changed':changed}
         elif mutating: self._verify_event('pre',[],started)
         result=self._run(name,args,context)
         if not result.get('ok'): return result
@@ -1351,7 +1354,7 @@ class Tools:
             except PlatformUnavailable: raise
             except Exception: changed.append('창 또는 대화상자')
         self._verify_event('post' if mutating else 'checkpoint',changed,started)
-        if changed and capable: return dict(result,ok=False,verification_failed=True,say='작업 후 상태가 변경되었습니다. 대상을 다시 확인하세요.')
+        if changed and capable and mutating: return dict(result,ok=False,verification_failed=True,say='작업 후 상태가 변경되었습니다. 대상을 다시 확인하세요.')
         return result
     def _run(self, name, args, context):
         try:

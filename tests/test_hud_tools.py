@@ -99,9 +99,30 @@ def test_legacy_verification_checks_post_checkpoint_and_final_values():
     assert tools.run('type_text',{'text':'first'},context)['ok']
     assert tools.run('list_windows',{},context)['ok']
     desktop.value='external'
-    assert not tools.run('list_windows',{},context)['ok']
+    assert tools.run('list_windows',{},context)['ok']  # Read-only checkpoint reports drift without blocking.
     assert tools.final_verification()
     assert {'pre','post','checkpoint','final'} <= {event['phase'] for event in events}
+
+def test_dynamic_browser_chrome_focus_find_type_rebases_read_checkpoints():
+    class Dynamic(VerifiedDesktop):
+        def focus_window(self,window): pass
+        def verification_snapshot(self,hwnd):
+            result=super().verification_snapshot(hwnd)
+            result['title']='Chrome title '+str(self.snapshots)
+            result['url']='https://example.invalid/'+str(self.snapshots)
+            result['controls']['chrome']={'name':'Favorites '+str(self.snapshots),'role':'Edit','rect':(0,0,20,20),'value':str(self.snapshots),'toggle':None,'document':False}
+            return result
+    desktop=Dynamic(); tools=Tools(desktop); events=[]; tools.begin_verification(events.append); context={}
+    assert tools.run('focus_window',{'query':'Chrome'},context)['ok']
+    assert tools.run('find',{'query':'이름'},context)['ok']
+    assert tools.run('type_text',{'text':'Alice'},context)['ok']
+    assert desktop.value=='Alice' and not tools.final_verification()
+    # A read observes document drift, reports it, and establishes a new baseline.
+    desktop.value='external'
+    assert tools.run('find',{'query':'이름'},context)['ok']
+    assert any(e['phase']=='checkpoint' and not e['ok'] for e in events)
+    assert tools._observed[1]['controls']['a']['value']=='external'
+    assert tools.run('type_text',{'text':'Bob'},context)['ok']
 
 def test_partial_typing_reports_masked_changed_readback(monkeypatch):
     import pytest

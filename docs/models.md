@@ -140,3 +140,20 @@ python -m pytest tests/test_hud_models.py -q -p no:asyncio
 71 passed in 2.36s
 ```
 MODELS changed only models.py, test_hud_models.py and this document. The remaining live integration step belongs to the lead: restart the HUD so the corrected cache loader repairs the empty success entry automatically. No manual cache deletion or user settings edit is needed.
+
+## Suite-wide credential and network isolation
+The leaking test was `tests/test_hud_tools.py::test_find_uia_survives_forbidden_vision_and_zero_width_window_titles`. With a synthetic key and external sockets blocked before connection, its background `hud-vision-find` worker reproduced this path: `_ensure_vision` -> `check_vision_policy` -> `model_host` -> `models.config_for` -> Gemini catalogue -> native models GET. No real credentials or external transmission were used for this reproduction. The original catalogue discovery consumes API requests; paid generation was not observed in this trace.
+
+The authorized new `tests/conftest.py` autouse fixture redirects LOCALAPPDATA and models._home to a separate temporary runtime directory, stubs _gemini_key to empty (tests may explicitly override), clears catalogue/registry/credential/HTTP caches, and closes pooled HTTP connections at teardown. Socket create_connection, connect and connect_ex permit only localhost and numeric loopback addresses. Denied attempts are recorded and fail teardown even if a background thread catches or obscures the original exception. CORE retained its additional server fixture isolation. This fixture applies to tests/; benchmark/regressions is also included in validation but is outside its directory scope.
+
+The first complete run found one fixture interference: a dry-run test requires its tmp_path to stay empty. Moving model runtime storage to tmp_path_factory resolved that issue without changing the dry-run test or product files.
+
+Final commands and raw result lines:
+```text
+python -X dev -W error::ResourceWarning -m pytest tests benchmark/regressions -q -p no:asyncio
+1293 passed, 19 skipped in 83.35s (0:01:23)
+
+python -m pytest tests/test_no_internal_hosts.py -q -p no:asyncio
+22 passed in 1.52s
+```
+Changed files for this round: tests/conftest.py (new, explicitly authorized), docs/models.md. No changes to other owners' tests, real settings, or model implementation. The synthetic-key diagnostic intentionally exposed a background-thread warning; the final isolated full run emitted no warning summary.
