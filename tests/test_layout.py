@@ -28,7 +28,9 @@ class WindowsLayout(unittest.TestCase):
         self.app.memory.names.return_value = []
 
     def test_app(self):
-        self.check_layout(self.root, self.app, ("combo", "entry", "list"))
+        self.check_layout(
+            self.root, self.app, ("combo", "entry", "list", "log", "move_button")
+        )
 
     def test_desk(self):
         from cueglide.desk import Desk

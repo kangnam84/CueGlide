@@ -6,6 +6,7 @@ import time
 from ctypes import wintypes as w
 from dataclasses import replace
 from hashlib import sha256
+from math import isfinite
 from threading import Lock
 
 from .core import Target, normalize
@@ -208,7 +209,7 @@ def _validate(auto, window, target, point, expected_pointer):
     # A UIA provider can block. Check again before either moving or clicking.
     _check_surface(hwnd, point)
     if _pointer() != expected_pointer:
-        raise RuntimeError("포인터가 움직여 클릭을 취소했습니다. 다시 미리 보세요.")
+        raise RuntimeError("포인터가 움직여 작업을 중단했습니다. 다시 미리 보세요.")
 
 
 class _Mouse(c.Structure):
@@ -262,19 +263,32 @@ def _observe(auto, window, target, point) -> str:
 
 def click(hwnd: int, target: Target, *, deadline: float | None = None) -> str:
     """Dispatch one left click after fresh hit tests before and after pointer motion."""
+    return _locked_dispatch(hwnd, target, deadline, send_click=True)
+
+
+def move(hwnd: int, target: Target, *, deadline: float) -> str:
+    """Move to the approved target and recheck it without sending button events."""
+    if deadline is None or not isfinite(deadline):
+        raise RuntimeError("승인 시간을 확인할 수 없습니다. 다시 미리 보세요.")
+    return _locked_dispatch(hwnd, target, deadline, send_click=False)
+
+
+def _locked_dispatch(hwnd, target, deadline, *, send_click):
     if not _CLICK_LOCK.acquire(blocking=False):
-        raise RuntimeError("이미 클릭을 처리 중입니다. 화면에서 결과를 확인하세요.")
+        raise RuntimeError(
+            "이미 마우스 작업을 처리 중입니다. 화면에서 결과를 확인하세요."
+        )
     try:
         # An approval may still be valid after a slow provider has gone stale.
         limit = time.monotonic() + _MAX_DISPATCH_SECONDS
         if deadline is not None:
             limit = min(limit, deadline)
-        return _dispatch(hwnd, target, limit)
+        return _dispatch(hwnd, target, limit, send_click=send_click)
     finally:
         _CLICK_LOCK.release()
 
 
-def _dispatch(hwnd, target, deadline):
+def _dispatch(hwnd, target, deadline, *, send_click):
     import uiautomation as auto
 
     _check_time(deadline)
@@ -293,7 +307,10 @@ def _dispatch(hwnd, target, deadline):
         user.SetForegroundWindow(hwnd)
         time.sleep(0.1)
     point = _center(target.rect)
-    events = (_Input * 2)(_Input(mouse=_Mouse(flags=2)), _Input(mouse=_Mouse(flags=4)))
+    if send_click:
+        events = (_Input * 2)(
+            _Input(mouse=_Mouse(flags=2)), _Input(mouse=_Mouse(flags=4))
+        )
     with auto.UIAutomationInitializerInThread():
         _validate(auto, window, target, point, origin)
         _check_time(deadline)
@@ -302,6 +319,8 @@ def _dispatch(hwnd, target, deadline):
         time.sleep(0.08)  # hover can reveal a menu, overlay or a different control
         _validate(auto, window, target, point, (point.x, point.y))
         _check_time(deadline)
+        if not send_click:
+            return "포인터만 이동했습니다. 클릭하지 않았습니다. 위치를 확인하세요."
         if user.SendInput(2, events, c.sizeof(_Input)) != 2:
             raise RuntimeError(
                 "입력이 일부만 전달됐을 수 있습니다. 화면과 마우스 상태를 확인하세요."

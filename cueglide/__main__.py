@@ -9,9 +9,11 @@ import tkinter as tk
 from tkinter import ttk
 
 from . import planner, windows
+from .chat import Chat
 from .core import Pending
 from .dokkaebi import blocked
 from .guidance import ERROR, Guidance, guide
+from .memory import Memory
 from .surface import brief
 
 INK = "#101522"
@@ -57,7 +59,7 @@ class Ring:
         api.SetWindowPos(handle, -1, x - 6, y - 6, width, height, 0x0010 | 0x0040)
 
 
-class App:
+class App(Chat):
     def __init__(self, root, ask=guide):
         self.ask = ask
         self.root = root
@@ -71,7 +73,11 @@ class App:
 
         root.bind("<Escape>", lambda e: self.cancel())
         self.status = tk.StringVar()
-        self.query = tk.StringVar()
+        self.query = self.text = tk.StringVar()
+        self.window = root
+        self.memory = Memory()
+        self.route = getattr(ask, "route", lambda _, operation: operation())
+        self.move_deadline = None
         body, rail = shell(root, "화면 안내", self.workspace, self.refresh)
         caption(rail, "처음 사용하시나요?", 14, WHITE, True).pack(fill="x")
         caption(
@@ -86,37 +92,32 @@ class App:
             True,
         ).pack(side="bottom", fill="x")
 
-        def card():
-            box = tk.Frame(
-                body,
-                bg=WHITE,
-                highlightbackground=BORDER,
-                highlightthickness=1,
-                padx=19,
-                pady=15,
-            )
-            box.pack(fill="x", pady=(0, 14))
-            return box
+        top = tk.Frame(body, bg=body.cget("bg"))
+        top.pack(fill="x", pady=(0, 12))
+        caption(top, "대상 창", 14, INK, True).pack(side="left", padx=(0, 14))
+        self.combo = ttk.Combobox(top, state="readonly", font=(FONT, -15))
+        self.combo.pack(fill="x", ipady=2, expand=True)
+        self.combo.bind("<<ComboboxSelected>>", lambda _: self.reset())
 
-        box = card()
-        caption(box, "무엇을 찾고 계신가요?", 20, INK, True).pack(fill="x")
-        caption(
-            box,
-            "창을 선택하고 찾을 항목을 입력하세요. 위치만 표시하며 자동으로 클릭하지 않습니다.",
-            14,
-            MUTED,
-        ).pack(fill="x", pady=(4, 15))
-        self.combo = ttk.Combobox(box, state="readonly", font=(FONT, -15))
-        self.combo.pack(fill="x", ipady=3)
-        self.combo.bind("<<ComboboxSelected>>", lambda e: self.reset())
-        search = tk.Frame(box, bg=WHITE)
-        search.pack(fill="x", pady=(12, 0))
-        button(search, "모델로 찾기", lambda: self.find(True)).pack(side="right")
-        button(search, "찾기", lambda: self.find(False), "primary").pack(
-            side="right", padx=9
+        box = tk.Frame(
+            body,
+            bg=WHITE,
+            highlightbackground=BORDER,
+            highlightthickness=1,
+            padx=15,
+            pady=12,
         )
+        box.pack(side="bottom", fill="x", pady=(0, 0))
+        search = tk.Frame(box, bg=WHITE)
+        search.pack(side="bottom", fill="x", pady=(10, 0))
+        button(search, "음성 입력", self.dictate).pack(side="left")
+        button(search, "위치 찾기", lambda: self.find(False)).pack(side="left", padx=8)
+        button(search, "모델로 찾기", lambda: self.find(True), "quiet").pack(
+            side="left"
+        )
+        button(search, "대화 보내기", self.chat, "primary").pack(side="right")
         field = tk.Frame(
-            search,
+            box,
             bg=WHITE,
             highlightthickness=1,
             highlightbackground=BORDER,
@@ -132,12 +133,17 @@ class App:
             font=(FONT, -16),
             relief="flat",
         )
-        self.entry.pack(fill="both", expand=True, padx=10)
-        self.hint = caption(self.entry, "예를 들어 “저장 버튼 어디 있어?”", 15, MUTED)
+        self.entry.pack(fill="both", expand=True, padx=10, ipady=8)
+        self.hint = caption(
+            self.entry, "질문을 입력하거나 화면에서 찾을 항목을 적어 주세요", 15, MUTED
+        )
         self.hint.bind("<Button-1>", lambda _: self.entry.focus_set())
         self.entry.bind("<FocusIn>", lambda _: self.hint.place_forget())
         self.entry.bind("<FocusOut>", lambda _: self.placeholder())
-        self.entry.bind("<Return>", lambda e: self.find(False))
+        self.entry.bind(
+            "<Return>",
+            lambda e: self.status.set("대화 보내기 또는 위치 찾기를 선택하세요."),
+        )
         self.query.trace_add("write", lambda *_: self.reset())
         area = tk.Frame(
             body,
@@ -147,10 +153,43 @@ class App:
             padx=19,
             pady=14,
         )
-        area.pack(fill="both", expand=True)
-        caption(area, "찾은 항목", 16, INK, True).pack(fill="x")
+        area.pack(side="bottom", fill="x", pady=(10, 10))
+        chat = tk.Frame(
+            body,
+            bg=WHITE,
+            highlightbackground=BORDER,
+            highlightthickness=1,
+            padx=16,
+            pady=6,
+        )
+        chat.pack(fill="both", expand=True)
+        head = tk.Frame(chat, bg=WHITE)
+        head.pack(fill="x")
+        caption(head, "대화", 17, INK, True).pack(side="left")
+        button(head, "대화 지우기", self.clear, "quiet").pack(side="right")
+        self.log = tk.Text(
+            chat,
+            bg=WHITE,
+            fg=INK,
+            relief="flat",
+            bd=0,
+            height=3,
+            wrap="word",
+            font=(FONT, -15),
+            spacing3=3,
+        )
+        history = ttk.Scrollbar(chat, command=self.log.yview)
+        self.log.configure(yscrollcommand=history.set)
+        history.pack(side="right", fill="y")
+        self.log.pack(fill="both", expand=True)
+        self.transcript()
+        caption(area, "마우스 안내", 16, INK, True).pack(fill="x")
         actions = tk.Frame(area, bg=WHITE)
         actions.pack(side="bottom", fill="x", pady=(12, 0))
+        self.move_button = button(actions, "마우스 이동", self.move)
+        self.move_button.configure(takefocus=False)
+        self.move_button.bind("<Key>", lambda _: "break")
+        self.move_button.pack(side="left", padx=(0, 8))
         self.prepare = button(actions, "실행 준비", lambda: self.preview(True))
         self.prepare.pack(side="left")
         button(actions, "취소  Esc", self.cancel, "quiet").pack(side="left", padx=6)
@@ -166,7 +205,7 @@ class App:
             anchor="w",
             justify="left",
             wraplength=610,
-            height=3,
+            height=2,
             padx=14,
         ).pack(side="bottom", fill="x")
         results = tk.Frame(area, bg=WHITE)
@@ -182,7 +221,7 @@ class App:
             bd=0,
             highlightthickness=0,
             font=(FONT, -16),
-            height=3,
+            height=2,
             activestyle="none",
         )
         scroll = ttk.Scrollbar(results, command=self.list.yview)
@@ -190,7 +229,10 @@ class App:
         scroll.pack(side="right", fill="y")
         self.list.pack(fill="both", expand=True)
         self.empty = caption(
-            results, "검색 결과에서 항목을 선택하면 위치를 표시합니다.", 14, MUTED
+            results,
+            "창을 고르고 위치 찾기를 누르면 클릭 없이 위치만 표시합니다.",
+            14,
+            MUTED,
         )
         self.list.bind("<<ListboxSelect>>", lambda e: self.preview(False))
         self.refresh()
@@ -201,7 +243,33 @@ class App:
         else:
             self.hint.place(x=1, rely=0.5, anchor="w")
 
+    def invalidate(self):
+        self.reset()
+
+    def move(self):
+        if self.pending.item or not self.list.curselection() or not self.move_deadline:
+            self.status.set("먼저 위치 찾기로 항목 하나를 선택하세요.")
+            return
+        target = self.rows[self.list.curselection()[0]]
+        hwnd = self.windows[self.combo.current()][0]
+        deadline = self.move_deadline
+        self.reset()
+        epoch = self.epoch
+        self.root.update_idletasks()
+        if epoch != self.epoch:
+            return
+        try:
+            self.status.set(windows.move(hwnd, target, deadline=deadline))
+        except (ValueError, RuntimeError) as exc:
+            self.status.set(f"이동 중단 · {str(exc)[:76]}")
+        except Exception:  # noqa: BLE001
+            self.status.set(
+                "마우스 위치를 확인하지 못했습니다. 화면을 직접 확인하세요."
+            )
+
     def _disarm(self):
+        self.move_deadline = None
+        self.move_button.configure(state="disabled")
         self.epoch += 1
         self.ring.hide()
         self.pending.clear()
@@ -210,9 +278,7 @@ class App:
         if self.timer:
             self.root.after_cancel(self.timer)
             self.timer = None
-        self.status.set(
-            "찾기를 누르세요. 입력란을 비우면 창의 전체 항목을 볼 수 있습니다."
-        )
+        self.status.set("질문은 대화 보내기, 화면 안내는 위치 찾기를 누르세요.")
 
     def reset(self):
         self._disarm()
@@ -245,7 +311,9 @@ class App:
     def refresh(self, practice=False):
         self.reset()
         self.windows = windows.list_windows()
-        self.combo.set("안내할 창 선택")
+        self.combo.set(
+            "마우스로 안내할 창 선택  ·  대화만 할 때는 선택하지 않아도 됩니다"
+        )
         self.combo["values"] = [f"{title}   ·   {hwnd}" for hwnd, title in self.windows]
         if practice:
             for i, (_, title) in enumerate(self.windows):
@@ -375,6 +443,9 @@ class App:
             self.status.set(
                 "위치만 표시합니다. 필요하면 실행 준비를 누르세요.\n확실하지 않으면 Esc로 취소하세요."
             )
+        if not arm:
+            self.move_deadline = time.monotonic() + 15
+            self.move_button.configure(state="normal")
         self.timer = self.root.after(15000, self.expire)
 
     def expire(self):

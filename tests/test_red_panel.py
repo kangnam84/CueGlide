@@ -53,6 +53,7 @@ class RedPanel(unittest.TestCase):
             Listbox=Mock(return_value=ListBox()),
             Label=Mock(),
             Entry=Mock(),
+            Text=Mock(),
             Frame=Mock(),
         )
         self.enterContext(
@@ -152,6 +153,33 @@ class RedPanel(unittest.TestCase):
         )
         self.selector.assert_not_called()
         self.consent.assert_not_called()
+
+    def test_pointer_is_explicit_and_never_armed(self):
+        self.find()
+        self.desktop.move.assert_not_called()
+        self.app.move()
+        self.app.move()
+        self.desktop.move.assert_called_once_with(10, THEME, deadline=15)
+        self.desktop.click.assert_not_called()
+        self.assertIsNone(self.app.pending.item)
+        self.arm()
+        self.app.move()
+        self.desktop.move.assert_called_once()
+
+    def test_dictation_revokes_click_and_obeys_cancel(self):
+        with patch("cueglide.chat.voice.start") as start:
+            self.arm()
+            self.app.dictate()
+            self.assertIsNone(self.app.pending.item)
+            self.app.cancel()
+            self.tick(200)
+            start.assert_not_called()
+            self.app.dictate()
+            self.tick(200)
+            start.assert_called_once_with(self.app.entry)
+            self.desktop.move.assert_not_called()
+            self.desktop.click.assert_not_called()
+            self.selector.assert_not_called()
 
     def test_stop_before_snapshot_or_consent(self):
         for query in ("네", "취소", "승인", "모양하지 마"):

@@ -29,9 +29,11 @@ py -3 -m venv .venv
 1. Click **연습 시작**. A separate window opens with a disposable **Appearance / 모양** checkbox.
 2. Check the mint outline. The checkbox should still be empty. Move the two windows apart if they overlap.
 3. Choose **실행 준비** and press **Esc** in CueGlide. Nothing should change.
-4. Choose **찾기** again to refresh the cancelled selection, then **실행 준비** and **1회 클릭**. Watch the checkbox change.
+4. Choose **위치 찾기** again to refresh the cancelled selection, then **실행 준비** and **1회 클릭**. Watch the checkbox change.
 
-To try your own app, leave it visible, choose **창 목록 새로고침**, pick its window, and enter a whole button name or supported alias. **찾기** with an empty field lists accessible controls. Select a row to highlight it. Duplicate labels stay separate.
+To try your own app, leave it visible, choose **창 목록 새로고침**, pick its window, and enter a whole button name or supported alias. **위치 찾기** with an empty field lists accessible controls. Select a row to highlight it. Duplicate labels stay separate.
+
+Use **대화 보내기** for chat. **음성 입력** requests Windows dictation (Win+H) after consent. Speech may be sent to Microsoft. Stop dictation and review the text before sending. **마우스 이동** moves the pointer to the previewed control without clicking. Hover may open menus. Search again to prepare a separate click.
 
 ## Task desk
 
@@ -47,7 +49,7 @@ $env:CUEGLIDE_MODEL = "your-served-model"
 .\.venv\Scripts\python.exe -m cueglide
 ```
 
-Use **모델로 찾기** and review the destination. If required, supply `CUEGLIDE_API_KEY` via your environment. **찾기** runs locally. **모델로 찾기** sends your question and up to 100 control names and roles from the selected window after confirmation. Labels may include private text. Use a trusted endpoint and HTTPS for remote servers. The model can nominate one existing index. It cannot supply coordinates, scripts, or click permissions.
+Use **모델로 찾기** and review the destination. If required, supply `CUEGLIDE_API_KEY` via your environment. **위치 찾기** runs locally. **모델로 찾기** sends your question and up to 100 control names and roles from the selected window after confirmation. Labels may include private text. Use a trusted endpoint and HTTPS for remote servers. The model can nominate one existing index. It cannot supply coordinates, scripts, or click permissions.
 
 ## Limits worth knowing
 

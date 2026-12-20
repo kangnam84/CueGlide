@@ -100,9 +100,25 @@ class OpenUltron(unittest.TestCase):
         self.assertEqual(len(panel.rows), 1, panel.status.get())
         root.update()
         ring = panel.ring.window
-        x, y, *_ = panel.rows[0].rect
+        x, y, ring_right, ring_bottom = panel.rows[0].rect
         self.assertLess(abs(ring.winfo_rootx() - x + 6), 3)
         self.assertLess(abs(ring.winfo_rooty() - y + 6), 3)
+        root.lift()
+        root.focus_force()
+        root.update()
+        panel.move_button.invoke()
+        self.assertIn("포인터만 이동", panel.status.get())
+        self.assertEqual(
+            windows._pointer(), ((x + ring_right) // 2, (y + ring_bottom) // 2)
+        )
+        self.assertFalse(windows.user.SendMessageW(box, 0xF0, 0, 0))
+        self.assertIsNone(panel.pending.item)
+        panel.find(False)
+        until = time.monotonic() + 10
+        while not panel.rows and time.monotonic() < until:
+            root.update()
+            time.sleep(0.03)
+        self.assertTrue(panel.rows, panel.status.get())
         panel.preview(True)
         panel.cancel()
         self.assertIsNone(panel.pending.item)

@@ -1,14 +1,13 @@
 """Task desk. Model output is inert. Only this view owns its click capability."""
 
-import queue
-import threading
 import time
 import tkinter as tk
 from tkinter import messagebox, simpledialog, ttk
 
-from . import planner, windows
+from . import windows
+from .chat import Chat
 from .core import Pending
-from .guidance import ERROR, Guidance
+from .guidance import Guidance
 from .memory import Memory
 from .surface import (
     BG,
@@ -29,7 +28,7 @@ from .workflow import Workflow
 MINT, LILAC = "#63edc1", "#c4afff"
 
 
-class Desk:
+class Desk(Chat):
     def __init__(self, app):
         self.app = app
         self.route = getattr(app.ask, "route", lambda _, operation: operation())
@@ -166,10 +165,13 @@ class Desk:
             highlightcolor=BLUE,
         )
         self.entry.pack(fill="x", ipady=6, pady=7)
-        self.entry.bind("<Return>", lambda _: self.plan())
+        self.entry.bind(
+            "<Return>", lambda _: self.status.set("계획 확인 또는 대화를 선택하세요.")
+        )
         self.text.trace_add("write", lambda *_: self.cancel())
         controls = bar(composer)
         button(controls, "계획 확인", self.plan, "primary").pack(side="left")
+        button(controls, "음성 입력", self.dictate).pack(side="left", padx=(6, 0))
         button(controls, "대화", self.chat).pack(side="left", padx=6)
         button(controls, "AI 계획 초안", lambda: self.chat(True)).pack(side="left")
         button(
@@ -186,19 +188,8 @@ class Desk:
         self.status.set(
             "창을 고르고 작업을 입력하세요. 연습 창에서는 ‘예시’로 시작하세요."
         )
-        self.note(
-            "안내",
-            "대화와 AI 초안은 실행되지 않습니다. 계획 확인 후 단계마다 직접 승인하세요.",
-        )
-        for line in self.memory.history():
-            self.note("나" if line["role"] == "user" else "도깨비", line["content"])
+        self.transcript()
         self.reload_names()
-
-    def note(self, who, text):
-        self.log.configure(state="normal")
-        self.log.insert("end", f"{who}   {text}\n\n")
-        self.log.see("end")
-        self.log.configure(state="disabled")
 
     def invalidate(self):
         self.epoch += 1
@@ -223,6 +214,7 @@ class Desk:
         self.cancel()
         self.app.root.geometry(self.window.geometry())
         self.window.destroy()
+        self.app.transcript()
         self.app.root.deiconify()
 
     def refresh(self):
@@ -230,40 +222,6 @@ class Desk:
         self.windows = windows.list_windows()
         self.combo.set("작업할 창 선택  ·  대화만 할 때는 선택하지 않아도 됩니다")
         self.combo["values"] = [f"{title} · {hwnd}" for hwnd, title in self.windows]
-
-    def run(self, query, work, accept, timeout=12):
-        token = self.epoch
-        limit = time.monotonic() + timeout
-        out = queue.Queue()
-
-        def worker():
-            try:
-                if token == self.epoch:
-                    out.put(self.route(query, work))
-            except Exception:  # noqa: BLE001 - private provider errors
-                out.put(Guidance(ERROR, []))
-
-        def poll():
-            if token != self.epoch:
-                return
-            if time.monotonic() >= limit:
-                self.invalidate()
-                self.status.set(
-                    "시간이 지났습니다. 화면을 직접 확인하세요. 자동으로 다시 실행하지 않습니다."
-                )
-            elif out.empty():
-                self.window.after(60, poll)
-            else:
-                answer = out.get()
-                if answer.text == ERROR:
-                    self.status.set(
-                        "응답을 확인할 수 없습니다. 창 또는 모델 연결을 확인하세요."
-                    )
-                else:
-                    accept(answer)
-
-        threading.Thread(target=worker, daemon=True).start()
-        poll()
 
     def plan(self):
         self.cancel()
@@ -471,75 +429,6 @@ class Desk:
             dispatch,
             timeout=8,
         )
-
-    def chat(self, suggest=False):
-        from .conversation import reply
-
-        self.cancel()
-        text = self.text.get().strip()
-        if not text or len(text) > 1800:
-            self.status.set("질문을 1~1800자 이내로 입력하세요.")
-            return
-        try:
-            server = planner.endpoint()
-        except (KeyError, ValueError):
-            self.status.set(
-                "모델 연결 설정이 필요합니다. 직접 입력한 작업은 모델 없이 계획 확인이 가능합니다."
-            )
-            return
-        history = self.memory.history()[-8:]
-        token = self.epoch
-        if not messagebox.askokcancel(
-            "대화 전송 확인",
-            f"{server.base}\n모델 {server.model}\n질문과 이전 대화 {len(history)}개를 보낼까요?\n화면이나 저장된 메모는 자동 첨부하지 않습니다.",
-            parent=self.window,
-        ):
-            return
-        if token != self.epoch:
-            return
-        self.status.set("답변을 기다립니다. 화면 조작은 하지 않습니다.")
-        failure = []
-
-        def work():
-            if token != self.epoch:
-                return Guidance(ERROR, [])
-            try:
-                return Guidance(reply(server, history, text, suggest=suggest), [])
-            except ValueError as exc:
-                failure.append(True)
-                return Guidance(str(exc), [])
-
-        def accept(answer):
-            if failure:
-                self.status.set(answer.text)
-                return
-            self.memory.add("user", text)
-            self.memory.add("assistant", answer.text)
-            self.note("나", text)
-            self.note("초안" if suggest else "도깨비", answer.text)
-            self.text.set(answer.text.replace("\n", " → ") if suggest else "")
-            self.status.set(
-                "실행하지 않았습니다. 초안을 검토한 후 계획 확인을 누르세요."
-                if suggest
-                else "대화만 진행했습니다. 다음 질문을 입력하세요."
-            )
-
-        self.run(text, work, accept, timeout=32)
-
-    def clear(self):
-        if not messagebox.askyesno(
-            "대화 지우기",
-            "현재 작업 계획과 클릭 승인이 취소됩니다. 대화 기록을 지울까요? 저장한 입력은 유지됩니다.",
-            parent=self.window,
-            default="no",
-        ):
-            return
-        self.cancel()
-        self.memory.clear_chat()
-        self.log.configure(state="normal")
-        self.log.delete("1.0", "end")
-        self.log.configure(state="disabled")
-        self.status.set("이 창의 대화를 지웠습니다. 따로 저장한 메모는 유지됩니다.")
 
     def reload_names(self):
         try:
