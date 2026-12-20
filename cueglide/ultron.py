@@ -15,6 +15,7 @@ class Turn:
     query: str
     snapshot: object
     selector: object
+    operation: object = None
     thread_id: int = field(default_factory=get_ident, init=False)
     result: Guidance | None = None
 
@@ -37,7 +38,11 @@ def install(brain):
         turn.result = Guidance(ERROR, [])
         yield {"type": "tool", "name": "guide", "phase": "start"}
         try:
-            turn.result = guide(turn.query, turn.snapshot, turn.selector)
+            turn.result = (
+                turn.operation()
+                if turn.operation is not None
+                else guide(turn.query, turn.snapshot, turn.selector)
+            )
         except Exception:  # noqa: BLE001 - isolate third-party UIA and network providers
             # Never expose UIA data, endpoint errors or exception text to the HUD.
             turn.result = Guidance(ERROR, [])
@@ -50,8 +55,10 @@ def install(brain):
     ):
         raise RuntimeError("호환되는 OpenUltron 응답 API가 필요합니다.")
 
-    def ask(query, snapshot, selector=None):
-        turn = Turn(uuid4().hex, query, snapshot, selector)
+    def ask(query, snapshot, selector=None, *, operation=None):
+        if brain.reply_events is not events:
+            return Guidance(ERROR, [])
+        turn = Turn(uuid4().hex, query, snapshot, selector, operation)
         token = current.set(turn)
         try:
             text, pending = brain.reply(
@@ -63,6 +70,10 @@ def install(brain):
         finally:
             current.reset(token)
 
+    def route(query, operation):
+        return ask(query, None, operation=operation)
+
+    ask.route = route
     original = brain.reply_events
     verified = False
     brain.reply_events = events

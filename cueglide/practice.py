@@ -29,7 +29,7 @@ def main(*, testing=False):
         px(64),
         px(80),
         px(448),
-        px(260),
+        px(310),
         None,
         None,
         None,
@@ -68,13 +68,14 @@ def main(*, testing=False):
     control("STATIC", "Guide highlights. Act toggles after confirmation.", 58, 24, 103)
     control("STATIC", "위치 안내 후 확인하면 아래 체크가 바뀝니다.", 83, 24, 104)
     box = control("BUTTON", "Appearance / 모양", 113, 43, 100, size=19, style=3)
+    control("BUTTON", "알림", 161, 42, 106, size=19, style=3)
     if testing:
-        control("EDIT", "secret", 170, 30, 101, style=0x20)
+        control("EDIT", "secret", 217, 30, 101, style=0x20)
     else:
         control(
             "STATIC",
             "Nothing is saved.   /   변경 사항은 저장되지 않습니다.",
-            174,
+            220,
             26,
             105,
             size=14,

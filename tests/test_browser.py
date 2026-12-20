@@ -1,4 +1,4 @@
-"""Live UIA exercise. Moves the pointer and clicks once in each test browser.
+"""Live UIA exercise. Two separately approved clicks per test browser.
 
 Run on an idle, unlocked Windows desktop with CUEGLIDE_BROWSER_TEST=1.
 Only the new browser process and its synthetic local page are inspected.
@@ -17,6 +17,8 @@ from pathlib import Path
 
 from cueglide.core import Pending, matches
 from cueglide.dokkaebi import resolve
+from cueglide.tasks import parse
+from cueglide.workflow import Workflow
 
 
 def _browser(executable):
@@ -67,9 +69,11 @@ class BrowserIntegration(unittest.TestCase):
         self._exercise(_browser("Microsoft/Edge/Application/msedge.exe"))
 
     def _exercise(self, binary):
+        from benchmark.desktop import wait_for_idle
         from cueglide import windows
 
         windows.enable_dpi()
+        wait_for_idle()
         lab = Path(__file__).resolve().parents[1] / ".lab"
         lab.mkdir(exist_ok=True)
         with _profile(lab) as folder:
@@ -83,7 +87,7 @@ class BrowserIntegration(unittest.TestCase):
                 <script>
                 let count = 0;
                 document.querySelector("button").onclick = function () {{
-                    this.textContent = "Applied / 적용됨";
+                    this.textContent = count === 0 ? "연습 상세" : "연습 결과";
                     document.title = "{token} / " + (++count);
                 }};
                 </script>""",
@@ -133,9 +137,18 @@ class BrowserIntegration(unittest.TestCase):
 
                     if not in_foreground():
                         windows.user.SetForegroundWindow(hwnd)
+                    if not in_foreground() and own_window() == hwnd:
+                        # Only request focus on this private test window before preview.
+                        import uiautomation as auto
+
+                        with auto.UIAutomationInitializerInThread():
+                            root = auto.ControlFromHandle(hwnd)
+                            if root and root.NativeWindowHandle == hwnd:
+                                root.SetFocus()
                     _wait_for(in_foreground)
 
                     previous = []
+                    reasons = set()
 
                     def ready_button():
                         nonlocal previous
@@ -143,16 +156,22 @@ class BrowserIntegration(unittest.TestCase):
                         # Only approve a control with two identical observations.
                         items = windows.snapshot(hwnd)
                         address = resolve("주소창", items)
+                        if not in_foreground():
+                            reasons.add("focus")
                         if len(address) != 1 or address[0].role != "Edit":
+                            reasons.add("address")
                             return None
                         current = resolve("모양", items)
                         stable = current == previous
                         previous = current
                         if not stable or not current:
+                            reasons.add("target")
                             return None
                         x, y, right, bottom = current[0].rect
                         point = w.POINT((x + right) // 2, (y + bottom) // 2)
                         at = windows.user.WindowFromPoint(point)
+                        if windows.user.GetAncestor(at, 2) != hwnd:
+                            reasons.add("obscured")
                         if in_foreground() and windows.user.GetAncestor(at, 2) == hwnd:
                             import uiautomation as auto
 
@@ -164,28 +183,49 @@ class BrowserIntegration(unittest.TestCase):
                                     == current[0]
                                 ):
                                     return current
+                                reasons.add("hit test")
 
-                    controls = _wait_for(ready_button)
+                    try:
+                        controls = _wait_for(ready_button)
+                    except AssertionError as exc:
+                        raise AssertionError(sorted(reasons)) from exc
                     self.assertEqual(len(controls), 1)
                     button = controls[0]
                     self.assertEqual(button.role, "Button")
                     self.assertEqual(button.label, "Appearance / 모양")
                     pending = Pending()
+                    flow = Workflow(parse("모양 → 연습 상세 => 연습 결과"))
+                    self.assertEqual(flow.prepare(windows.snapshot(hwnd)), button)
                     pending.arm(hwnd, button)
                     self.assertIn(f"{token} / 0", windows._title(hwnd))
-                    windows.click(hwnd, pending.take(hwnd, button))
+                    first, deadline = pending.consume(hwnd, button)
+                    flow.begin(first)
+                    windows.click(hwnd, first, deadline=deadline)
 
                     def clicked_once():
                         return f"{token} / 1" in windows._title(hwnd)
 
                     _wait_for(clicked_once, 5)
-                    self.assertTrue(matches("Applied / 적용됨", windows.snapshot(hwnd)))
+                    _wait_for(lambda: flow.observe(windows.snapshot(hwnd)), 5)
+                    self.assertEqual(flow.index, 1)
                     with self.assertRaises(ValueError):
                         pending.take(hwnd, button)
                     with self.assertRaises(RuntimeError):
                         windows.click(hwnd, button)
                     time.sleep(0.2)
                     self.assertTrue(clicked_once())
+                    second = flow.prepare(windows.snapshot(hwnd))
+                    self.assertIsNotNone(second, flow.message)
+                    self.assertEqual(second.label, "연습 상세")
+                    self.assertIsNone(pending.item)
+                    pending.arm(hwnd, second)
+                    target, deadline = pending.consume(hwnd, second)
+                    flow.begin(target)
+                    windows.click(hwnd, target, deadline=deadline)
+                    _wait_for(lambda: flow.observe(windows.snapshot(hwnd)), 5)
+                    self.assertTrue(flow.done)
+                    self.assertTrue(matches("연습 결과", windows.snapshot(hwnd)))
+                    self.assertIn(f"{token} / 2", windows._title(hwnd))
                 finally:
                     if hwnd and proc.poll() is None and windows._pid(hwnd) == proc.pid:
                         windows.user.PostMessageW(hwnd, 0x10, 0, 0)  # WM_CLOSE

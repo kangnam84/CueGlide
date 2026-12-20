@@ -66,6 +66,11 @@ class TeamGate(unittest.TestCase):
                 "dokkaebi": {"exact": 24},
             }
             (folder / "run-2.json").write_text(json.dumps(model))
+            with self.assertRaises(ValueError):
+                evidence(folder, current)
+            (folder / "journey-1.json").write_text(
+                json.dumps(current | {"passed": True, "context": True, "plan": True})
+            )
             self.assertEqual(evidence(folder, current)["live"], "run-1.json")
             for change in ({"dirty": True}, {"head": "b"}):
                 with self.assertRaises(ValueError):

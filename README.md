@@ -33,6 +33,10 @@ py -3 -m venv .venv
 
 To try your own app, leave it visible, choose **새로고침**, pick its window, and enter a whole button name or supported alias. **Find** with an empty field lists accessible controls. Select a row to highlight it. Duplicate labels stay separate.
 
+## Task desk
+
+Open **연습** (Practice), then **작업·대화** (Tasks and chat). Select **예시** and **계획 확인** to preview two checkbox goals. Each click requires a new 15-second approval. The desk checks the result before showing the next target. If evidence is missing, use **화면 재확인** to observe again without repeating input. The desk also supports text chat, validated plan drafts and explicitly saved notes protected by Windows DPAPI. [Korean walkthrough](README.ko.md#작업대화)
+
 ## Ask a local model
 
 For a question like “Where do I change the theme?”, configure an OpenAI-compatible chat endpoint such as vLLM. Replace these examples with your base URL and served model name.
@@ -47,9 +51,9 @@ Use **Ask AI** and review the destination. If required, supply `CUEGLIDE_API_KEY
 
 ## Limits worth knowing
 
-- This preview handles a single control at a time. It does not type, dictate, navigate sequences or decide whether a transaction is appropriate.
+- A task can contain up to six steps in one window. Typing, dictation and unattended clicks are outside this release.
 - Windows UI Automation must expose a named, enabled control. Custom canvases, elevated apps, hidden tabs and some browser controls may be unavailable. The scan skips password nodes and edit fields except recognized browser toolbar address bars and is bounded to 200 targets.
-- Guide outlines a snapshot. Run Find again after scrolling. Act checks the foreground window, control identity, bounding box and hit point before sending input. A page can still change during a click. Avoid sensitive actions. The result message confirms input dispatch only.
+- Guide outlines a snapshot. Run Find again after scrolling. Act checks the foreground window, control identity, bounding box and hit point before sending input. A page can still change during a click. Avoid sensitive actions. Checkbox transitions and newly visible expected labels provide limited evidence of progress.
 - Press Esc while CueGlide has focus to clear a preview. Moving the pointer during the final check can also cancel the click.
 
 ## Evidence and origins

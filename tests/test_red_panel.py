@@ -68,6 +68,7 @@ class RedPanel(unittest.TestCase):
         self.desktop.snapshot.return_value = [THEME]
         self.desktop.click.return_value = "done"
         self.selector = Mock(return_value=THEME)
+        self.server = SimpleNamespace(base="https://model.invalid")
         self.consent = self.enterContext(
             patch("tkinter.messagebox.askokcancel", return_value=True)
         )
@@ -81,7 +82,9 @@ class RedPanel(unittest.TestCase):
                 windows=self.desktop,
                 subprocess=Mock(),
                 os=SimpleNamespace(environ=env, getenv=env.get),
-                planner=SimpleNamespace(choose=self.selector),
+                planner=SimpleNamespace(
+                    choose=self.selector, endpoint=lambda: self.server
+                ),
                 threading=SimpleNamespace(Thread=self.thread),
                 time=SimpleNamespace(monotonic=Mock(return_value=0)),
             )
@@ -158,7 +161,7 @@ class RedPanel(unittest.TestCase):
 
     def test_model_consent_is_per_request_and_never_arms(self):
         self.find(QUESTION, True)
-        self.selector.assert_called_once_with(QUESTION, [THEME])
+        self.selector.assert_called_once_with(QUESTION, [THEME], server=self.server)
         self.assertEqual(self.app.rows, [THEME])
         self.assertIsNone(self.app.pending.item)
         self.app.preview(True)

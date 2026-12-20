@@ -109,6 +109,7 @@ class App:
         label(header, "도깨비     ", MINT, 19)
         button(header, "Practice · 연습", self.practice)
         button(header, "새로고침", self.refresh)
+        button(header, "작업·대화", self.workspace, MINT, INK)
         label(row(), "01    WINDOW    /    대상 창을 선택하세요")
         self.combo = ttk.Combobox(root, state="readonly", font=(FONT, 11))
         self.combo.pack(fill="x", ipady=4)
@@ -182,6 +183,13 @@ class App:
         self.reset()
         self.status.set("취소했습니다. 새 위치를 확인하려면 찾기를 눌러 주세요.")
 
+    def workspace(self):
+        from .desk import Desk
+
+        self.cancel()
+        self.desk = Desk(self)
+        self.root.withdraw()
+
     def practice(self):
         self.reset()
         epoch = self.epoch
@@ -224,10 +232,10 @@ class App:
                 )
                 return
             from tkinter.messagebox import askokcancel
-            from urllib.parse import urlsplit
 
             try:
-                host = urlsplit(os.environ["CUEGLIDE_BASE_URL"]).hostname
+                server = planner.endpoint()
+                host = server.base
             except ValueError:
                 host = None
             if not host:
@@ -252,7 +260,7 @@ class App:
         def select(question, targets):
             if not current():
                 raise ValueError("취소된 요청입니다.")
-            return planner.choose(question, targets)
+            return planner.choose(question, targets, server=server)
 
         def work():
             if not current():

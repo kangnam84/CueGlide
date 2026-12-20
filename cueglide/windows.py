@@ -8,7 +8,7 @@ from dataclasses import replace
 from hashlib import sha256
 from threading import Lock
 
-from .core import Target
+from .core import Target, normalize
 from .dokkaebi import is_address_label
 
 user = c.WinDLL("user32", use_last_error=True)
@@ -105,10 +105,10 @@ def _browser_toolbar(node, hwnd):
     return False
 
 
-def _target(node, window):
+def _target(node, window, *, expected=""):
     identity, bounds = window
     role = node.ControlTypeName.removesuffix("Control")
-    if role not in _ROLES and role != "Edit":
+    if role not in _ROLES and role != "Edit" and not (role == "Text" and expected):
         return None
     if node.IsPassword or node.IsOffscreen or not node.IsEnabled:
         return None
@@ -121,6 +121,8 @@ def _target(node, window):
     ):
         return None
     label = node.Name.strip()
+    if role == "Text" and normalize(label) != normalize(expected):
+        return None
     if role == "Edit" and not is_address_label(label):
         return None
     runtime_id = node.GetRuntimeId()
@@ -140,8 +142,8 @@ def _target(node, window):
     return Target(key, label, role, coords, toggle)
 
 
-def snapshot(hwnd: int) -> list[Target]:
-    """Read only named controls in the selected window. Never inspect edit values."""
+def snapshot(hwnd: int, *, expected: str = "", complete: bool = False) -> list[Target]:
+    """Only explicit result checks may include a matching static text node."""
     import uiautomation as auto
 
     window = _window(hwnd)
@@ -161,10 +163,12 @@ def snapshot(hwnd: int) -> list[Target]:
             stack.append(node.GetNextSiblingControl())
             if node.IsPassword:
                 continue
-            if target := _target(node, window):
+            if target := _target(node, window, expected=expected):
                 targets.append(target)
             if node.ControlTypeName != "EditControl":
                 stack.append(node.GetFirstChildControl())
+        if complete and (any(stack) or _window(hwnd)[0] != window[0]):
+            raise RuntimeError("창이 바뀌었거나 탐색이 불완전합니다. 다시 확인하세요.")
     return targets
 
 

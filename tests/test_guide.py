@@ -1,10 +1,11 @@
 import os
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from cueglide.core import Target
 from cueglide.guidance import ERROR, STOP, UNKNOWN, guide
@@ -59,9 +60,11 @@ class OpenUltron(unittest.TestCase):
     def test_ultron_panel(self):
         import tkinter as tk
 
+        from benchmark.desktop import wait_for_idle
         from cueglide.__main__ import App, windows
 
         windows.enable_dpi()
+        wait_for_idle()
         from ultron.server import ultron_brain
 
         original = ultron_brain.reply_events
@@ -111,9 +114,74 @@ class OpenUltron(unittest.TestCase):
             root.update()
             time.sleep(0.03)
         self.assertEqual(len(panel.rows), 1, panel.status.get())
+        root.lift()
+        root.focus_force()
         panel.preview(True)
         root.update()
         panel.confirm.invoke()
         panel.confirm.invoke()
         self.assertIn("체크 상태", panel.status.get())
         self.assertEqual(windows.user.SendMessageW(box, 0xF0, 0, 0), 1)
+
+        # Now use the actual desk on the same fixture. The first checkbox is on.
+        from cueglide.memory import Memory
+
+        temp = self.enterContext(tempfile.TemporaryDirectory())
+        panel.memory = Memory(temp)
+        panel.workspace()
+        desk = panel.desk
+        desk.window.geometry("+600+20")
+        root.update()
+
+        def wait_for(check):
+            end = time.monotonic() + 12
+            while time.monotonic() < end:
+                root.update()
+                if check():
+                    return
+                time.sleep(0.04)
+            self.fail(desk.status.get())
+
+        desk.text.set("모양 끄고 알림 켜 줘")
+        desk.plan()
+        wait_for(lambda: desk.target)
+        self.assertEqual(desk.target.label, "Appearance / 모양")
+        desk.arm()
+        desk.cancel()
+        desk.confirm.invoke()
+        self.assertEqual(windows.user.SendMessageW(box, 0xF0, 0, 0), 1)
+        desk.plan()
+        wait_for(lambda: desk.target)
+        desk.arm()
+        root.update()
+        desk.confirm.invoke()
+        desk.confirm.invoke()
+        wait_for(lambda: desk.target and desk.flow.index == 1)
+        self.assertEqual(desk.target.label, "알림")
+        self.assertIsNone(desk.pending.item)
+        self.assertEqual(windows.user.SendMessageW(box, 0xF0, 0, 0), 0)
+        self.assertEqual(desk.target.toggle, 0)
+        desk.arm()
+        root.update()
+        desk.confirm.invoke()
+        wait_for(lambda: desk.flow.done)
+        self.assertEqual(desk.flow.index, 2)
+        self.assertEqual(
+            next(t for t in windows.snapshot(hwnd) if t.label == "알림").toggle, 1
+        )
+        # Replanning already completed goals should issue no more input.
+        desk.plan()
+        wait_for(lambda: desk.flow.done)
+        self.assertIsNone(desk.pending.item)
+        with patch("tkinter.simpledialog.askstring", return_value="연습 계획"):
+            desk.save()
+        desk.text.set("")
+        desk.memory = Memory(temp)
+        desk.load()
+        self.assertEqual(desk.text.get(), "모양 끄고 알림 켜 줘")
+        self.assertIsNone(desk.flow)
+        self.assertIsNone(desk.pending.item)
+        with patch("tkinter.messagebox.askyesno", return_value=True):
+            desk.forget()
+        self.assertEqual(Memory(temp).names(), [])
+        desk.close()

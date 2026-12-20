@@ -51,6 +51,11 @@ def test_report(result, args):
         )
     if args.ultron:
         required.add("test_guide.OpenUltron.test_ultron_panel")
+        required.add("test_memory.MemoryTests.test_explicit_round_trip_and_forget")
+        required.add("test_workflow.WorkflowTests.test_demo")
+        required.add("test_workflow_red.RedWorkflow.test_13_no_retry")
+        required.add("test_workflow_red.RedWorkflow.test_14_late_result")
+        required.add("test_workflow_red.RedWorkflow.test_19_next_requires_preview")
     missing = required - result.passed_ids
     return {
         "timestamp": int(time.time()),

@@ -67,6 +67,17 @@ class SimulatedDesktop(unittest.TestCase):
         self.assertIn("확인할 수 없습니다", self.api.click(11, self.target))
         self.user.SendInput.assert_called_once()
 
+    def test_result_text_never_available_for_a_click_or_generic_snapshot(self):
+        self.hit.ControlTypeName = "TextControl"
+        self.hit.Name = "배송 준비중"
+        self.assertIsNone(self.api._target(self.hit, self.window))
+        self.assertIsNone(self.api._target(self.hit, self.window, expected="배송"))
+        text = self.api._target(self.hit, self.window, expected="배송 준비중")
+        self.assertEqual(text.role, "Text")
+        with self.assertRaises(RuntimeError):
+            self.api.click(11, text)
+        self.user.SendInput.assert_not_called()
+
     def test_unrelated_focus_cannot_be_stolen(self):
         self.user.GetForegroundWindow.return_value = 31
         self.assertRaises(RuntimeError, self.api.click, 11, self.target)
@@ -197,9 +208,11 @@ class SimulatedDesktop(unittest.TestCase):
 )
 class WindowsIntegration(unittest.TestCase):
     def test_native_checkbox(self):
+        from benchmark.desktop import wait_for_idle
         from cueglide import windows
 
         windows.enable_dpi()
+        wait_for_idle()
         user = windows.user
         label = "Appearance / 모양"
         fixture_code = "from cueglide.practice import main; main(testing=True)"

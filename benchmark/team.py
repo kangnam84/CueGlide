@@ -63,6 +63,15 @@ def evidence(folder, version):
     if not version.get("head") or version.get("dirty") is not False:
         raise ValueError("Commit the reviewed changes before final verification")
     live = None
+    journey = None
+    for path in sorted(folder.glob("journey-*.json")):
+        data = json.loads(path.read_bytes())
+        if data.get("head") == version["head"] and data.get("dirty") is False:
+            journey = (
+                path.name
+                if all(data.get(key) is True for key in ("passed", "context", "plan"))
+                else None
+            )
     models = {}
     for path in sorted(folder.glob("run-*.json")):
         data = json.loads(path.read_bytes())
@@ -77,9 +86,14 @@ def evidence(folder, version):
                 if ok and data.get("dokkaebi", {}).get("exact") == 24
                 else None
             )
-    if not live or not models or not all(models.values()):
+    if not live or not journey or not models or not all(models.values()):
         raise ValueError("Missing or failed live or model verification on current HEAD")
-    return {"live": live, "models": list(models.values()), **version}
+    return {
+        "live": live,
+        "journey": journey,
+        "models": list(models.values()),
+        **version,
+    }
 
 
 def main():
