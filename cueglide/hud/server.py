@@ -169,6 +169,7 @@ class HUDServer(ThreadingHTTPServer):
                  secrets_store=None, window_manager=None, foreground_tracker_factory=None):
         owns_agent = agent is None
         self.foreground_tracker = None
+        self.foreground_tracker_error = None
         from .policy import load_policy
         from .audit import Audit
         self.policy = policy if policy is not None else load_policy()
@@ -247,7 +248,8 @@ class HUDServer(ThreadingHTTPServer):
                 self.foreground_tracker = tracker
                 desktop.previous_foreground_hwnd = tracker.previous_foreground_hwnd
                 tracker.start()
-            except Exception:
+            except Exception as exc:
+                self.foreground_tracker_error = type(exc).__name__
                 if self.foreground_tracker is not None:
                     try: self.foreground_tracker.stop()
                     except Exception: pass
@@ -1005,6 +1007,53 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(409, {'ok': False, 'reason': '사용자 설정 파일을 확인해 주세요.'})
         if path == '/api/state':
             return self.reply(200, self.server.state())
+        if path == '/api/foreground':
+            desktop=getattr(getattr(self.server.agent,'tools',None),'desktop',None)
+            result={'foreground_hwnd':None,'previous_hwnd':None,'eligible_hwnds':None,
+                    'tracker_running':self.server.foreground_tracker is not None,
+                    'tracker_error':self.server.foreground_tracker_error}
+            for key,method in (('foreground_hwnd','foreground_hwnd'),('previous_hwnd','previous_foreground_hwnd')):
+                try:
+                    value=getattr(desktop,method)()
+                    result[key]=value if type(value) is int and value>0 else None
+                except Exception as exc:result[key+'_error']=type(exc).__name__
+            try:
+                tools=self.server.agent.tools
+                from .tools import canonical_app
+                allowed={canonical_app(value) for value in self.server.policy.allowed_apps}
+                result['eligible_hwnds']=[row['hwnd'] for row in desktop.list_windows()
+                    if not tools._is_hud(row) and canonical_app(row.get('app','')) in allowed]
+            except Exception as exc:result['eligible_hwnds_error']=type(exc).__name__
+            return self.reply(200,result)
+        if path == '/api/audit':
+            audit = self.server.audit
+            if audit is None:return self.reply(200, {'enabled': False, 'records': None, 'text': None})
+            try:
+                files=sorted(audit.root.glob('????-??-??.jsonl'))
+                chunks=[]
+                for file in files[-2:]:
+                    if file.is_symlink() or file.stat().st_size > audit.MAX_FILE_BYTES:raise ValueError()
+                    chunks.append(file.read_text(encoding='utf-8'))
+                records=[json.loads(line) for chunk in chunks for line in chunk.splitlines() if line.strip()]
+                if any(not isinstance(row,dict) for row in records):raise ValueError()
+                return self.reply(200, {'enabled': True, 'records': records[-1000:], 'text': ''.join(chunks)})
+            except (OSError,ValueError):return self.reply(503, {'ok': False})
+        if path == '/api/vision-transport':
+            query=parse_qs(urlsplit(self.path).query,keep_blank_values=True)
+            since=query.get('since_epoch_ms')
+            if since is not None:
+                try:
+                    if len(since)!=1:raise ValueError()
+                    since=float(since[0])
+                    if not math.isfinite(since) or since<0:raise ValueError()
+                except (ValueError,TypeError):return self.reply(400, {'ok':False})
+            snapshot=getattr(getattr(self.server.agent,'tools',None),'vision_transport_snapshot',None)
+            if not callable(snapshot):return self.reply(200, {'complete': False, 'records': None})
+            if since is not None:
+                if 'since_epoch_ms' not in inspect.signature(snapshot).parameters:
+                    return self.reply(200, {'complete':False,'records':None,'reasons':['scoped_snapshot_unavailable']})
+                return self.reply(200, snapshot(since_epoch_ms=since))
+            return self.reply(200, snapshot())
         if path == '/api/models':
             try:
                 return self.reply(200, {'models': self.server.model_list(), 'current': self.server.selected_model})

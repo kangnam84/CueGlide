@@ -440,7 +440,12 @@ window.DOKKAEBI_MESSAGES = {
     "verify.drift": "입력 후 값이 바뀌었습니다: {labels}",
     "server.error.verification_changed": "마지막 확인 이후 변경되었습니다. 대상을 다시 찾아 확인하세요.",
     "server.error.verification_unavailable": "상태를 확인할 수 없어 다음 동작을 멈췄습니다.",
-    "server.error.ambiguous": "대상이 여러 개입니다. 먼저 구역이나 대상 이름으로 하나를 선택해 주세요."
+    "server.error.ambiguous": "대상이 여러 개입니다. 먼저 구역이나 대상 이름으로 하나를 선택해 주세요.",
+    "server.error.vision_box_implausible": "화면 인식 대상의 범위가 너무 커서 안전하게 특정하지 못했습니다. 클릭하지 않았습니다. 대상 이름이나 영역을 더 구체적으로 지정해 주세요.",
+    "server.error.vision_label_mismatch": "화면 인식 위치의 실제 대상 이름이 요청과 다릅니다. 클릭하지 않았습니다. 대상을 다시 찾아주세요.",
+    "server.error.vision_label_absent": "요청한 대상이 화면에 보이지 않습니다. 클릭하지 않았습니다. 대상을 화면에 표시한 뒤 다시 찾아주세요.",
+    "server.agent.action_denied": "승인이 거절되었거나 만료되어 {target} {action} 작업을 실행하지 않았습니다. 필요하면 다시 요청하세요.",
+    "server.agent.action_failed": "{target} {action} 작업을 완료하지 못했습니다. {reason}"
   },
   "en": {
     "app.name": "Dokkaebi",
@@ -883,7 +888,12 @@ window.DOKKAEBI_MESSAGES = {
     "verify.drift": "Values changed after input: {labels}",
     "server.error.verification_changed": "The state has changed since the last check. Find the target again and verify it.",
     "server.error.verification_unavailable": "Could not verify the state, so the next action was stopped.",
-    "server.error.ambiguous": "Several matching targets were found. Nothing was clicked. Specify one by its section or target name."
+    "server.error.ambiguous": "Several matching targets were found. Nothing was clicked. Specify one by its section or target name.",
+    "server.error.vision_box_implausible": "The screen-recognized target area was too large to identify safely. Nothing was clicked. Specify the target name or region more precisely.",
+    "server.error.vision_label_mismatch": "The actual control name at the recognized screen position differs from the requested target. Nothing was clicked. Find the target again.",
+    "server.error.vision_label_absent": "The requested control is not visible on screen. Nothing was clicked. Make the target visible, then find it again.",
+    "server.agent.action_denied": "The action on {target} ({action}) was not performed because approval was denied or expired. Request it again if needed.",
+    "server.agent.action_failed": "Could not complete the action on {target} ({action}). {reason}"
   },
   "ja": {
     "app.name": "トッケビ",
@@ -1326,7 +1336,12 @@ window.DOKKAEBI_MESSAGES = {
     "verify.drift": "入力後に値が変わりました：{labels}",
     "server.error.verification_changed": "前回の確認後に状態が変わりました。対象を探し直して確認してください。",
     "server.error.verification_unavailable": "状態を確認できないため、次の操作を停止しました。",
-    "server.error.ambiguous": "一致する対象が複数見つかりました。まだクリックしていません。区画名や対象名で1つを指定してください。"
+    "server.error.ambiguous": "一致する対象が複数見つかりました。まだクリックしていません。区画名や対象名で1つを指定してください。",
+    "server.error.vision_box_implausible": "画面認識で検出した対象の範囲が大きすぎるため、安全に特定できませんでした。クリックはしていません。対象名や領域をより具体的に指定してください。",
+    "server.error.vision_label_mismatch": "画面認識で特定した位置にある実際のコントロール名が、指定された対象と異なります。クリックはしていません。対象を探し直してください。",
+    "server.error.vision_label_absent": "指定されたコントロールが画面に表示されていません。クリックはしていません。対象を画面に表示してから、探し直してください。",
+    "server.agent.action_denied": "承認が拒否されたか有効期限が切れたため、{target}に対する操作（{action}）は実行していません。必要に応じて再度依頼してください。",
+    "server.agent.action_failed": "{target}に対する操作（{action}）を完了できませんでした。{reason}"
   },
   "zh": {
     "app.name": "Dokkaebi",
@@ -1769,7 +1784,12 @@ window.DOKKAEBI_MESSAGES = {
     "verify.drift": "输入后值发生了变化：{labels}",
     "server.error.verification_changed": "状态自上次检查后已发生变化。请重新查找目标并确认。",
     "server.error.verification_unavailable": "无法确认状态，已停止后续操作。",
-    "server.error.ambiguous": "找到了多个匹配目标，尚未点击任何目标。请通过区域名称或目标名称指定其中一个。"
+    "server.error.ambiguous": "找到了多个匹配目标，尚未点击任何目标。请通过区域名称或目标名称指定其中一个。",
+    "server.error.vision_box_implausible": "屏幕识别出的目标范围过大，无法安全地确定目标。未执行点击。请更具体地指定目标名称或区域。",
+    "server.error.vision_label_mismatch": "屏幕识别位置上的实际控件名称与请求的目标不一致。未执行点击。请重新查找目标。",
+    "server.error.vision_label_absent": "请求的控件未显示在屏幕上。未执行点击。请先让目标显示在屏幕上，再重新查找。",
+    "server.agent.action_denied": "批准被拒绝或已过期，因此未对{target}执行操作（{action}）。如有需要，请重新请求。",
+    "server.agent.action_failed": "未能完成对{target}的操作（{action}）。{reason}"
   }
 };
 (function () {

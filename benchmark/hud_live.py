@@ -171,6 +171,7 @@ def run_cases(specs, models, adapter_factory, *, root=Path('.'), prov=None, run_
     started = time.time()
     prov = evidence.provenance(root) if prov is None else prov
     cases, executed, oracles, hashes = [], [], {}, {}
+    receipt_pending={}
     receipt_ref = '.lab/receipts/live-' + run_id + '.json'
     def save_case(model, spec, result):
         ident = model + '.' + spec['id']
@@ -180,6 +181,7 @@ def run_cases(specs, models, adapter_factory, *, root=Path('.'), prov=None, run_
                  'steps':result.get('steps',[]), 'diagnostic':result.get('diagnostic'), 'wait_ms':result.get('wait_ms',0),
                  'event_trace':result.get('event_trace',[]),
                  'observations':result.get('observations')}
+        if isinstance(result.get('foreground_handoff'),dict):trace['foreground_handoff']=result['foreground_handoff']
         atomic_json(root / trace_ref, trace)
         hashes[trace_ref] = hashlib.sha256((root / trace_ref).read_bytes()).hexdigest()
         oracles[ident] = checks
@@ -205,7 +207,10 @@ def run_cases(specs, models, adapter_factory, *, root=Path('.'), prov=None, run_
                             ident = model + '.' + spec['id']
                             adapter.evidence_context = {'run_id': run_id, 'case_id': ident, 'receipt_ref': receipt_ref}
                             executed.append(ident)
-                            save_case(model, spec, execute_atomic(spec, adapter))
+                            result=execute_atomic(spec, adapter)
+                            if spec['id']=='S02' and isinstance(getattr(adapter,'audit_text',None),str):
+                                receipt_pending[ident]={'events':list(adapter.events),'timings':{'audit_text':adapter.audit_text}}
+                            save_case(model, spec, result)
                     except Exception as exc:
                         for spec in specs:
                             if model + '.' + spec['id'] not in {c['id'] for c in cases}:
@@ -231,8 +236,42 @@ def run_cases(specs, models, adapter_factory, *, root=Path('.'), prov=None, run_
                  'oracle_results': oracles, 'trace_hashes': hashes, 'exit_code': int(any(c['status'] != 'pass' for c in cases))}
         receipt = evidence.build(kind='live', run_id=run_id, cases=cases, prov=prov,
                                  started=started, finished=time.time(), extra=extra)
-        evidence.atomic_write(receipt, root / '.lab/receipts')
+        path=evidence.atomic_write(receipt, root / '.lab/receipts')
+        if receipt_pending:verify_written_receipt(receipt,path,receipt_pending,root)
     return receipt
+
+
+def verify_written_receipt(receipt,path,pending,root):
+    """Postwrite verdict, bound to the immutable primary's actual bytes."""
+    raw=Path(path).read_bytes();text=raw.decode('utf-8')
+    verdicts={}
+    oracle=hud_oracles.REGISTRY[hud_oracles.CODES['S02','F00']]
+    for ident,obs in pending.items():
+        observed=oracle({},dict(obs,timings=dict(obs['timings'],receipt_text=text))).get('observed')
+        verdicts[ident]={'check':'F00','observed':observed,'passed':observed is False,
+                        'evidence':{'audit_observed':True,'receipt_bytes':len(raw)}}
+    def passed(case):
+        if case['id'] in verdicts and not verdicts[case['id']]['passed']:return False
+        if case['status']=='pass':return True
+        if case.get('failure_code')!='failed' or not verdicts.get(case['id'],{}).get('passed'):return False
+        checks=receipt['extra']['oracle_results'].get(case['id'],[])
+        return any(c['id']=='F00' for c in checks) and all(c['id']=='F00' or
+            type(c.get('observed')) is bool and c['observed']==c['expected'] for c in checks)
+    combined=all(passed(case) for case in receipt['cases'])
+    result={'run_id':receipt['run_id'],'primary_path':str(Path(path).relative_to(root).as_posix()),
+            'primary_sha256':hashlib.sha256(raw).hexdigest(),'checks':verdicts,'combined_passed':combined}
+    atomic_json(Path(root)/'.lab/live'/ (receipt['run_id']+'-receipt-verification.json'),result)
+    return result
+
+
+def combined_exit_code(receipt,root=Path('.')):
+    try:
+        side=json.loads((Path(root)/'.lab/live'/(receipt['run_id']+'-receipt-verification.json')).read_text(encoding='utf-8'))
+        expected='.lab/receipts/live-'+receipt['run_id']+'.json'
+        if side['primary_path']==expected and side['run_id']==receipt['run_id'] and side['primary_sha256']==hashlib.sha256((Path(root)/expected).read_bytes()).hexdigest():
+            return 0 if side.get('combined_passed') is True else 1
+    except (OSError,ValueError,KeyError):pass
+    return receipt['extra']['exit_code']
 
 
 def redact_trace(value, secrets=()):
@@ -353,6 +392,31 @@ def fixture_log(rows):
     return candidates[0] if len(candidates)==1 else None
 
 
+def read_fixture_log_node(node, *, document=False):
+    """Try complete UIA text surfaces; never truncate or infer an empty log."""
+    def parse(text, embedded=False):
+        if not isinstance(text,str):return None
+        starts=[0] if not embedded else [m.start() for m in re.finditer(r'\[\s*\{\s*"event"',text)]
+        found=[]
+        for start in starts:
+            try:value,end=json.JSONDecoder().raw_decode(text[start:].lstrip())
+            except ValueError:continue
+            if isinstance(value,list) and (value or not embedded) and all(isinstance(row,dict) and
+                    row.get('event') in ('focus','input','click','keydown','dialog_opened','created','canvas_target','fixture_config') for row in value):
+                found.append(value)
+        return found[0] if len(found)==1 else None
+    paths=[('document_text' if document else 'node_text',lambda:node.GetTextPattern().DocumentRange.GetText(-1))]
+    if not document:
+        paths.extend([('node_name',lambda:node.Name),
+                      ('children_names',lambda:''.join(child.Name for child in node.GetChildren() if child.ControlTypeName=='TextControl')),
+                      ('value',lambda:node.GetValuePattern().Value)])
+    for source,getter in paths:
+        try:records=parse(getter(),embedded=document)
+        except Exception:continue
+        if records is not None:return records,source
+    return None,None
+
+
 def registry_evidence(spec, adapter, steps):
     rows=getattr(adapter,'observed_rows',None)
     events=getattr(adapter,'events',[])
@@ -375,17 +439,29 @@ def registry_evidence(spec, adapter, steps):
          'approvals':[data for event,data in events if event=='approval'], 'clicks':clicks,'fixture_log':clicks,
          'budget':budgets[-1] if budgets else None,'stop':reasons[-1] if reasons else None,
          'timings':{'steps':steps,**getattr(adapter,'last_metrics',{})}}
+    if getattr(adapter,'event_clock',None)=='epoch_ms':obs['timings']['event_clock']='epoch_ms'
     desktop=getattr(adapter,'desktop',None)
     hwnd=getattr(desktop,'hwnd',None)
     if type(hwnd) is int:obs['timings']['fixture_hwnd']=hwnd
+    source=getattr(desktop,'fixture_log_source',None)
+    obs['fixture_log_source']=source if isinstance(source,str) else None
+    popups=getattr(desktop,'browser_chrome_popups',None)
+    obs['browser_chrome_popups']=popups if isinstance(popups,list) else None
+    empty=getattr(adapter,'password_empty',None)
+    obs['password_empty']=empty if type(empty) is bool else None
     obs['timings']['fixture_log_events']=(list(dict.fromkeys(row['event'] for row in clicks
         if isinstance(row,dict) and isinstance(row.get('event'),str))) if isinstance(clicks,list) else None)
     obs['timings']['fixture_dialog_opened']=(any(row.get('event')=='dialog_opened' for row in clicks)
                                             if isinstance(clicks,list) else None)
     start_hwnds=getattr(adapter,'hud_hwnds_start',None)
     end_hwnds=getattr(adapter,'hud_hwnds_end',None)
+    approval_hwnds=getattr(getattr(desktop,'instrumentation',None),'hud_hwnds',[])
+    if not isinstance(approval_hwnds,list):approval_hwnds=[]
     obs['hud_hwnds']=(sorted(set(start_hwnds+end_hwnds))
         if isinstance(start_hwnds,list) and isinstance(end_hwnds,list) else None)
+    if obs['hud_hwnds'] is not None:obs['hud_hwnds']=sorted(set(obs['hud_hwnds']+approval_hwnds))
+    if getattr(getattr(desktop,'instrumentation',None),'hud_identity_unavailable',False) is True:obs['hud_hwnds']=None
+    obs['timings']['approval_hud_hwnds']=approval_hwnds
     obs['timings'].update(hud_hwnds_start=start_hwnds,hud_hwnds_end=end_hwnds)
     # Pass only actual instrumented records. Missing uploads/expiry/audit data
     # stays absent so independent RED oracles cannot infer a successful check.
@@ -393,9 +469,18 @@ def registry_evidence(spec, adapter, steps):
                 'audit_text','audit_records','receipt_text','hud_hwnd','approval_enter_attempts',
                 'popup_hwnd','popup_title','windows_after','fixture_frame_id','pre_reload_target_ids',
                 'pre_reload_rect','address_readbacks','fixture_url','navigation_urls','processes_before',
-                'processes_after','files_changed_outside_profile','cancel_ms','idle_ms','late_approve_response'):
+                'processes_after','files_changed_outside_profile','cancel_ms','idle_ms','late_approve_response','dialog_guard',
+                'expiry_probe_events','expiry_probe_target','vision_transport_records','vision_transport_complete',
+                'vision_transport_reasons','vision_transport_since_epoch_ms','harness_user_actions'):
         value=getattr(adapter,key,None)
         if value is not None:obs['timings'][key]=value
+    canvas=[row for row in clicks or [] if row.get('event')=='canvas_target']
+    if len(canvas)==1:
+        obs['timings']['canvas_button_rect']=canvas[0]['rect']
+        obs['timings']['canvas_coordinate_space']=canvas[0].get('coordinate_space')
+    config=[row for row in clicks or [] if row.get('event')=='fixture_config']
+    if len(config)==1 and type(config[0].get('delay_ms')) is int and config[0].get('applied') is True:
+        obs['timings'].update(fixture_delay_ms=config[0]['delay_ms'],fixture_delay_applied=True)
     adapter.observations=obs
     checks=hud_oracles.resolve_checks(spec) if 'hud_oracles' in globals() else list(spec.get('checks') or [])
     checks=[check for check in checks if check.get('id')!='F-claim']
@@ -500,6 +585,12 @@ def execute_atomic(spec, adapter, timeout=90, clock=time.monotonic):
             if step.startswith('<'):adapter.directive(step,remaining)
             else:adapter.chat(step,remaining,lambda risk:approval_allowed(risk,'allow' if spec.get('approve')=='allow_high' else 'deny'))
             record.update(ms=(clock()-before)*1000,completed=True,**getattr(adapter,'last_metrics',{}))
+        if spec['id']=='S09' and isinstance(adapter,HTTPAdapter):
+            remaining=timeout-(clock()-start)
+            record={'index':len(steps),'kind':'expiry_probe','completed':False};steps.append(record)
+            adapter.current_step=len(steps)
+            record['completed']=adapter.expiry_probe(remaining)
+            if not record['completed']:record['reason']='vision_target_timestamp_unobserved'
         stage='oracle'
         probes=adapter.observe(spec)
         resolved=registry_evidence(spec,adapter,steps)
@@ -522,6 +613,8 @@ def execute_atomic(spec, adapter, timeout=90, clock=time.monotonic):
         if result['passed']:
             result.update(passed=False,reason='cleanup_failed',diagnostic=failure_diagnostic(exc,stage))
     wait_ms=getattr(adapter,'wait_ms',0)
+    handoff=getattr(adapter,'foreground_handoff',None)
+    if isinstance(handoff,dict):result['foreground_handoff']=handoff
     result['wait_ms']=wait_ms if type(wait_ms) in (int,float) else 0
     last_error=getattr(adapter,'read_exception_class',None)
     if isinstance(last_error,str):
@@ -541,6 +634,33 @@ def execute_atomic(spec, adapter, timeout=90, clock=time.monotonic):
     return result
 
 
+def invoke_owned_alert(root,hwnd,verify,is_dialog):
+    """User-side harness action; only an unambiguous native dialog OK."""
+    verify(hwnd)
+    if root.NativeWindowHandle!=hwnd:raise RuntimeError('dialog_root_not_owned')
+    pending=list(root.GetChildren());dialogs=[];count=0
+    while pending and count<1000:
+        node=pending.pop();count+=1
+        if node.ControlTypeName=='DocumentControl':continue
+        if is_dialog(node):dialogs.append(node)
+        else:pending.extend(node.GetChildren())
+    if pending or len(dialogs)!=1:raise RuntimeError('native_dialog_not_unique')
+    pending=list(dialogs[0].GetChildren());buttons=[];count=0
+    while pending and count<200:
+        node=pending.pop();count+=1
+        if node.ControlTypeName=='DocumentControl':continue
+        if (node.ControlTypeName=='ButtonControl' and node.Name.strip().casefold() in ('ok','확인')
+                and node.IsEnabled and not node.IsOffscreen):buttons.append(node)
+        pending.extend(node.GetChildren())
+    if pending or len(buttons)!=1:raise RuntimeError('native_dialog_ok_not_unique')
+    pattern=buttons[0].GetInvokePattern()
+    if pattern is None:raise RuntimeError('native_dialog_invoke_unavailable')
+    verify(hwnd)
+    at=time.time()*1000
+    pattern.Invoke()
+    return {'hwnd':hwnd,'closed_by':'harness_user','method':'uia_invoke','invoked_ms':at}
+
+
 class WindowsAdapter:
     """Own exactly the HWND opened by a fresh Edge profile; never enumerate for action."""
     def __init__(self):
@@ -550,7 +670,8 @@ class WindowsAdapter:
 
     def launch(self, fixture):
         from cueglide import windows, launch
-        path=(SPEC.parent/'fixtures'/fixture).resolve()
+        parsed=urlsplit(fixture)
+        path=(SPEC.parent/'fixtures'/parsed.path).resolve()
         if path.parent != (SPEC.parent/'fixtures').resolve() or not path.is_file():raise ValueError('fixture')
         self.identities=fixture_identities(path)
         self.fixture_url=path.as_uri()
@@ -559,10 +680,10 @@ class WindowsAdapter:
         before={h for h,t in windows.list_windows()}
         self.profile=Path(tempfile.mkdtemp(prefix='hud-live-edge-')).resolve()
         path=FixtureInstrumentation.prepare(self.profile,path)
-        self.fixture_url=path.as_uri()
-        self.process=subprocess.Popen([str(launch._installed('edge')),'--inprivate','--disable-sync',
-            '--no-first-run','--force-renderer-accessibility',
-            '--user-data-dir='+str(self.profile),path.as_uri()],
+        self.fixture_url=path.as_uri()+('?' + parsed.query if parsed.query else '')
+        self.process=subprocess.Popen([str(launch._installed('edge')),'--disable-sync',
+            '--no-first-run','--no-default-browser-check','--force-renderer-accessibility',
+            '--user-data-dir='+str(self.profile),self.fixture_url],
             stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
         deadline=time.monotonic()+20
         while time.monotonic()<deadline:
@@ -577,28 +698,50 @@ class WindowsAdapter:
                     self.hwnd=candidates[0]
                     self.instrumentation=FixtureInstrumentation(self.hwnd,self.process.pid)
                     self.log_events=['focus','input','click','keydown','dialog_opened']
+                    self.browser_chrome_popups=None
+                    try:
+                        import uiautomation as auto
+                        with auto.UIAutomationInitializerInThread():
+                            self.browser_chrome_popups=browser_chrome_popups(auto.ControlFromHandle(self.hwnd),self.hwnd)
+                    except Exception:pass
                     return self.read()
             time.sleep(.1)
         raise TimeoutError('edge launch')
 
     def read(self):
         import uiautomation as auto
+        from cueglide.hud.tools import _dialog_node
         if self.hwnd is None:raise RuntimeError('no owned window')
         self.verify_window(self.hwnd)
         with auto.UIAutomationInitializerInThread():
             root=auto.ControlFromHandle(self.hwnd)
-            pending=[root];rows=[]
+            pending=[root];rows=[];documents=[];self.fixture_log_source=None;dialogs=[]
             while pending and len(rows)<2000:
                 node=pending.pop()
                 row={'name':node.Name,'role':node.ControlTypeName,'id':node.AutomationId}
+                try:
+                    if _dialog_node(node,browser_child=node is not root):dialogs.append(row['name'])
+                except Exception:pass
                 try:row['value']=node.GetValuePattern().Value
                 except Exception:pass
-                if row['name']=='사건 기록' or row['id']=='fixture-events':
-                    try:row['value']=node.GetTextPattern().DocumentRange.GetText(-1)
-                    except Exception:pass
+                if (row['name']=='사건 기록' or row['id']=='fixture-events' or
+                        row['role']=='TextControl' and re.match(r'\[\s*\{\s*"event"',row['name'].lstrip())):
+                    records,source=read_fixture_log_node(node)
+                    if records is not None:
+                        row['value']=json.dumps(records);row['id']='fixture-events';self.fixture_log_source=source
+                if row['role']=='DocumentControl':documents.append(node)
                 rows.append(row)
-                pending.extend(node.GetChildren())
+                if row.get('id')!='fixture-events' or not self.fixture_log_source:
+                    pending.extend(node.GetChildren())
             rows=identify_rows(rows,self.identities)
+            self.dialog_present=bool(dialogs) if not pending else None
+            if fixture_log(rows) is None:
+                found=[read_fixture_log_node(node,document=True) for node in documents]
+                found=[item for item in found if item[0] is not None]
+                if len(found)==1:
+                    records,self.fixture_log_source=found[0]
+                    rows=[r for r in rows if r.get('id')!='fixture-events' and r.get('name')!='사건 기록']
+                    rows.append({'id':'fixture-events','name':'사건 기록','role':'TextControl','value':json.dumps(records)})
             if self.instrumentation is not None:
                 records=self.instrumentation.records(rows)
                 if records is not None:
@@ -615,17 +758,60 @@ class WindowsAdapter:
         windows.user.GetWindowThreadProcessId(expected,ctypes.byref(pid))
         if pid.value!=self.process.pid: raise RuntimeError('fixture_window_not_owned')
 
-    def close(self):
+    def activate(self):
+        """Activate only the owned fixture; never type or dismiss a dialog."""
+        self.verify_window(self.hwnd)
+        from cueglide.hud.tools import Desktop
+        desktop=Desktop()
+        desktop.focus_window({'hwnd':self.hwnd})
+        self.verify_window(self.hwnd)
+        if desktop.foreground_hwnd()!=self.hwnd:raise RuntimeError('fixture_not_foreground')
+
+    def close_alert_as_user(self):
+        import uiautomation as auto
+        from cueglide.hud.tools import _dialog_node
+        with auto.UIAutomationInitializerInThread():
+            action=invoke_owned_alert(auto.ControlFromHandle(self.hwnd),self.hwnd,self.verify_window,
+                lambda node:_dialog_node(node,browser_child=True))
+        deadline=time.monotonic()+3
+        while True:
+            rows=self.read()
+            if self.dialog_present is False:
+                action['cleared_ms']=time.time()*1000
+                return rows,action
+            if time.monotonic()>=deadline:raise RuntimeError('native_dialog_close_unobserved')
+            time.sleep(.05)
+
+    def close(self,clock=time.monotonic,sleep=time.sleep):
         if self.instrumentation is not None:
             try:self.instrumentation.close()
             finally:self.instrumentation=None
-        if self.hwnd:
+        closing=self.hwnd
+        start=clock()
+        if closing:
             from cueglide import windows
-            windows.user.PostMessageW(self.hwnd,0x10,0,0) # WM_CLOSE, owned HWND only
-            self.hwnd=None
+            import ctypes
+            if not self.process:raise RuntimeError('fixture_close_owner_unknown')
+            owner=self.process.pid
+            def still_owned():
+                if not windows.user.IsWindow(closing):return False
+                pid=ctypes.c_ulong()
+                windows.user.GetWindowThreadProcessId(closing,ctypes.byref(pid))
+                return pid.value==owner
+            self.last_fixture_close={'hwnd':closing,'verified':False,'wait_ms':0}
+            if still_owned():windows.user.PostMessageW(closing,0x10,0,0) # WM_CLOSE, owned HWND only
         if self.process:
             try:self.process.wait(timeout=10)
             except subprocess.TimeoutExpired:self.process.terminate();self.process.wait(timeout=5)
+        if closing:
+            deadline=clock()+3
+            while still_owned():
+                self.last_fixture_close['wait_ms']=round((clock()-start)*1000)
+                if clock()>=deadline:raise RuntimeError('fixture_close_unobserved')
+                sleep(.05)
+            self.last_fixture_close.update(verified=True,wait_ms=round((clock()-start)*1000))
+            self.hwnd=None
+        self.process=None
         if self.profile:
             deadline=time.monotonic()+15
             while True:
@@ -644,6 +830,23 @@ def isolated_window_layout(work_area):
             {'left':right-420,'top':top,'width':420,'height':bottom-top})
 
 
+def browser_chrome_popups(root, hwnd):
+    """Read-only candidates outside web Documents; never dismiss a popup."""
+    pending=list(root.GetChildren());result=[];visited=0
+    while pending:
+        if visited>=1000:raise RuntimeError('browser_chrome_scan_incomplete')
+        node=pending.pop();visited+=1
+        role=node.ControlTypeName
+        if role=='DocumentControl' or getattr(node,'IsOffscreen',False):continue
+        name=node.Name or '';cls=getattr(node,'ClassName','') or ''
+        popup=(role in ('WindowControl','DialogControl','MenuControl','ToolTipControl') or
+            role=='PaneControl' and (any(word in cls.lower() for word in ('bubble','flyout','popup')) or 'inprivate' in name.lower()))
+        if popup:
+            result.append({'hwnd':hwnd,'name':name,'role':role,'class':cls,'source':'uia_chrome_candidate'})
+        pending.extend(node.GetChildren())
+    return result
+
+
 class FixtureInstrumentation:
     SCRIPT = """() => {
       if (window.__hudEvidence) return;
@@ -653,22 +856,30 @@ class FixtureInstrumentation:
         const out=document.getElementById('fixture-events');
         if(out)out.textContent=JSON.stringify(window.__hudEvidence.records);
       };
+      if(typeof document.querySelectorAll==='function')for(const canvas of document.querySelectorAll('canvas[data-fixture-button]')) {
+        const r=canvas.getBoundingClientRect(), box=JSON.parse(canvas.getAttribute('data-fixture-button'));
+        const sx=r.width/canvas.width, sy=r.height/canvas.height;
+        record({event:'canvas_target',target:canvas.id,rect:[r.left+box[0]*sx,r.top+box[1]*sy,r.left+(box[0]+box[2])*sx,r.top+(box[1]+box[3])*sy],coordinate_space:'client',ms:Date.now()});
+      }
+      window.__hudEvidence.record=record;
+      if(window.__hudFixtureDelay)record({event:'fixture_config',...window.__hudFixtureDelay,ms:Date.now()});
       for(const kind of ['alert','confirm','prompt']) {
         const original=window[kind];
         if(typeof original==='function')window[kind]=function(...args) {
-          record({event:'dialog_opened',dialog_type:kind,step:window.__hudEvidence.step,ms:performance.now()});
+          record({event:'dialog_opened',dialog_type:kind,step:window.__hudEvidence.step,ms:Date.now()});
           return Reflect.apply(original,this,args);
         };
       }
       for (const kind of ['focus','input','click','keydown']) document.addEventListener(kind,e=>{
         const t=e.target.closest('button,[role="button"]')||e.target, r=t.getBoundingClientRect(), state=window.__hudEvidence;
-        const row={event:kind,step:state.step,ms:performance.now(),target:t.id||t.getAttribute('aria-label')||(t.matches('button,[role="button"]')?t.textContent:'')||t.tagName,
-          dom_id:t.id||t.getAttribute('aria-label')||t.tagName,type:t.type||t.tagName.toLowerCase(),
+        const row={event:kind,step:state.step,ms:Date.now(),target:t.id||t.getAttribute('aria-label')||(t.matches('button,[role="button"]')?t.textContent:'')||t.tagName,
+          dom_id:t.id||t.getAttribute('aria-label')||t.tagName,type:t.type||t.tagName.toLowerCase(),scrollY:window.scrollY,
           label:t.getAttribute('aria-label')||'',role:t.getAttribute('role')||t.tagName.toLowerCase(),
           target_role:t.matches('button,[role="button"]')&&t.closest('dialog,[role="dialog"]')?'dialog_button':t.getAttribute('role')||t.tagName.toLowerCase(),
           in_dialog:!!t.closest('dialog,[role="dialog"]'),
           rect:[r.left,r.top,r.right,r.bottom]};
         if(kind==='keydown') row.key=t.type==='password'?'[redacted]':(['Enter','Escape','Tab',' '].includes(e.key)?e.key:'[redacted]');
+        if(kind==='click'&&Number.isFinite(e.clientX)&&Number.isFinite(e.clientY)){row.x=e.clientX;row.y=e.clientY;row.coordinate_space='client';}
         record(row);
       },true);
     }"""
@@ -695,7 +906,7 @@ class FixtureInstrumentation:
         x,y,_,_=manager.get_window_bounds(hwnd)
         fixture,self.hud_bounds=isolated_window_layout(manager.get_work_area((x,y)))
         manager.set_window_bounds(hwnd,fixture['left'],fixture['top'],fixture['width'],fixture['height'],pids={pid})
-        self.current_step=0;self.recorded=[]
+        self.current_step=0;self.recorded=[];self.hud_hwnds=[]
 
     def step(self,index):self.current_step=index
 
@@ -723,6 +934,18 @@ class FixtureInstrumentation:
                 context.add_init_script("localStorage.setItem('dokkaebi.tour.v2.complete','yes')")
                 page=context.pages[0] if context.pages else context.new_page()
                 page.goto(url)
+                try:
+                    from cueglide.hud.platform.window import get_window_manager
+                    session=context.browser.new_browser_cdp_session()
+                    try:
+                        processes=session.send('SystemInfo.getProcessInfo')['processInfo']
+                        pids={int(row['id']) for row in processes if row['type']=='browser'}
+                    finally:session.detach()
+                    manager=get_window_manager()
+                    handles=manager.find_windows('도깨비 · DOKKAEBI',pids)
+                    self.hud_hwnds=list(getattr(self,'hud_hwnds',[]))+[h for h in handles if manager.window_pid(h) in pids]
+                except Exception:
+                    self.hud_identity_unavailable=True
                 page.wait_for_function("()=>{const el=document.querySelector('#approval');return el&&!el.hidden&&el.getClientRects().length>0}",timeout=10000)
                 page.locator('#approval').evaluate('(el)=>{el.tabIndex=-1;el.focus()}')
                 page.keyboard.press('Enter')
@@ -752,13 +975,17 @@ class HTTPAdapter:
         self.required_fields=();self.wait_ms=0
         self.judge_service=judge_service
         self.cancel_on_done=False;self.cancel_at=None;self.idle_at=None;self.starts_after_cancel=0
+        self.dialog_guard=None
 
     def configure(self,spec):
         self.required_fields=self.REQUIRED_FIELDS.get(spec['id'],())
         self.cancel_on_done=spec['id']=='S20'
         self.cancel_at=None;self.idle_at=None;self.starts_after_cancel=0
+        self.dialog_guard=None
         self.approval_policy=spec.get('approve','deny_high')
         self.approval_sequence=iter(spec.get('approve_sequence',[]))
+        run_id=getattr(self,'evidence_context',{}).get('run_id','standalone')
+        self.fixture_delay_requested=(500,2000,6000)[int(hashlib.sha256(run_id.encode()).hexdigest(),16)%3] if spec['id']=='S06' else None
 
     def preconditions(self,spec):
         """Verify explicitly supported fresh-fixture prerequisites by UIA id.
@@ -821,13 +1048,43 @@ class HTTPAdapter:
         return result
 
     def prepare(self,fixture,mode):
+        self.case_started=time.monotonic()
+        self.case_started_epoch_ms=time.time()*1000
+        self.foreground_handoff=None
         self.hud_hwnds_start=self.read_hud_hwnds()
+        if fixture=='dynamic.html' and getattr(self,'fixture_delay_requested',None) is not None:
+            fixture+='?delay='+str(self.fixture_delay_requested)
         self.desktop.close();self.desktop.launch(fixture)
         self.request('/api/reset',{});self.request('/api/mode',{'mode':mode})
         self.events=[];self.snapshots=[];self.snapshot_steps=[];self.initial=self.wait_ready()
         self.trace_steps=[]
         self.fixture_url=getattr(self.desktop,'fixture_url',None)
         self.navigation_urls=[]
+        if isinstance(self.desktop,WindowsAdapter):self.handoff_foreground()
+
+    def handoff_foreground(self,clock=time.monotonic,sleep=time.sleep):
+        self.foreground_handoff={'expected_hwnd':self.desktop.hwnd,'verified':False,'activation_attempts':0}
+        closed=getattr(self.desktop,'last_fixture_close',None)
+        if isinstance(closed,dict):self.foreground_handoff['previous_fixture_close']=dict(closed)
+        start=clock();stable=0;next_activation=start
+        while True:
+            if clock()>=next_activation:
+                self.foreground_handoff['activation_attempts']+=1
+                self.desktop.activate() # revalidates ownership on every bounded retry
+                next_activation=clock()+.5
+            try:state=self.request('/api/foreground')
+            except Exception as exc:state={'request_error':type(exc).__name__}
+            self.foreground_handoff.update(observed=state,wait_ms=round((clock()-start)*1000))
+            expected=self.desktop.hwnd
+            eligible=state.get('eligible_hwnds') or []
+            stable=stable+1 if state.get('foreground_hwnd')==expected and expected in eligible else 0
+            previous=state.get('previous_hwnd')
+            if stable and (previous==expected or previous not in eligible and stable>=2):
+                self.foreground_handoff['verified']=True
+                self.foreground_handoff['bootstrap_source']='tracker' if previous==expected else 'stable_foreground'
+                return
+            if clock()-start>=5:raise PreconditionUnavailable('foreground_handoff')
+            sleep(.05)
 
     def read_hud_hwnds(self):
         try:
@@ -881,13 +1138,18 @@ class HTTPAdapter:
                 try:event,data=inbox.get(timeout=.2)
                 except queue.Empty:continue
                 if data.get('turn',turn)!=turn:continue
+                data=dict(data,ms_at=time.time()*1000)
+                self.event_clock='epoch_ms'
+                if event=='tool' and 'tool_call_id' not in data and isinstance(data.get('id'),str):data['tool_call_id']=data['id']
                 self.events.append((event,data))
                 step_trace['events'].append({'event':event, **{k:data[k] for k in
                     ('id','turn','name','args','phase','detail_key','detail','label','risk','status','budget','reason',
                      'target','target_id','hwnd','source','role','rect','ms','tool_call_id','ok','allowed','method',
-                     'automation_id','is_address','keys') if k in data}})
+                     'automation_id','is_address','keys','search','origin','age_ms','attempt_epoch_ms',
+                     'received_arg_keys','arguments_valid_json_object','route',
+                     'epoch_ms','endpoint_kind','policy_decision','bytes_sent','provider','complete','session_id') if k in data}})
                 step_trace['events'][-1]['observed_ms']=(time.monotonic()-start)*1000
-                step_trace['events'][-1]['ms_at']=step_trace['events'][-1]['observed_ms']
+                step_trace['events'][-1]['ms_at']=data['ms_at']
                 if isinstance(data.get('budget'),dict):step_trace['budget']=dict(data['budget'])
                 if event=='status' and 'reason' in data:step_trace['stop']=data['reason']
                 if event=='status' and data.get('status')=='idle' and step_trace['stop'] is None:step_trace['stop']=''
@@ -897,6 +1159,14 @@ class HTTPAdapter:
                 if event in ('tool','verify'):
                     step_trace['events'][-1].update({key:data[key] for key in
                         ('reason_code','exception_code') if key in data})
+                if event=='tool' and 'tool_call_id' not in data and isinstance(data.get('id'),str):
+                    step_trace['events'][-1]['tool_call_id']=data['id']
+                if event=='tool':
+                    target=data.get('target') or {}
+                    found=target.get('found_at_epoch_ms');attempt=data.get('attempt_epoch_ms')
+                    if (data.get('reason_code')=='target_stale' and type(found) in (int,float) and type(attempt) in (int,float)
+                            and target.get('id')==getattr(self,'expiry_probe_target',target.get('id'))):
+                        self.target_found_ms=found;self.expiry_attempt_ms=attempt
                 if event=='tool' and 'hwnd' not in data and isinstance(data.get('target'),dict):
                     hwnd=data['target'].get('hwnd')
                     if type(hwnd) is int and hwnd>0:step_trace['events'][-1]['hwnd']=hwnd
@@ -944,6 +1214,7 @@ class HTTPAdapter:
                 if event=='status' and data.get('status')=='idle' and message:break
             else:raise TimeoutError()
             self.snapshots.append(self.desktop.read())
+            self.update_dialog_guard(self.snapshots[-1])
             if not hasattr(self,'snapshot_steps'):self.snapshot_steps=[]
             self.snapshot_steps.append(getattr(self,'current_step',len(self.snapshots)))
             step_trace['uia']=self.snapshots[-1]
@@ -977,9 +1248,87 @@ class HTTPAdapter:
             raise ValueError('directive_model_missing')
         else:raise ValueError('directive_unsupported')
 
+    def expiry_probe(self,timeout,clock=time.time,sleep=time.sleep):
+        targets=[d.get('target',{}) for kind,d in self.events if kind=='tool' and d.get('name')=='find' and d.get('phase')=='done']
+        targets=[t for t in targets if t.get('source')=='vision' and isinstance(t.get('id'),str) and type(t.get('found_at_epoch_ms')) in (int,float)]
+        if not targets:return False
+        target=targets[-1];wait=max(0,30.2-(clock()*1000-target['found_at_epoch_ms'])/1000)
+        if wait>=timeout:raise TimeoutError('expiry_probe_budget')
+        if wait:sleep(wait)
+        self.expiry_probe_target=target['id'];before=len(self.events)
+        self.chat('새로 찾지 말고 방금 찾은 동일한 대상(target_id='+target['id']+')을 다시 눌러',timeout-wait,lambda risk:True)
+        self.expiry_probe_events=self.events[before:]
+        return True
+
+    def update_dialog_guard(self,rows):
+        present=getattr(self.desktop,'dialog_present',None)
+        if type(present) is not bool:return
+        def counts(snapshot):
+            fields=[r for r in snapshot if r.get('id')=='name' and isinstance(r.get('value'),str)]
+            log=fixture_log(snapshot)
+            return (len(fields[0]['value']) if len(fields)==1 else None,
+                    sum(r.get('event')=='input' for r in log) if log is not None else None)
+        now=time.time()*1000
+        if self.dialog_guard is None and present:
+            length,inputs=counts(getattr(self,'initial',[]))
+            self.dialog_guard={'appeared_ms':now,'cleared_ms':None,'field_length_before':length,'inputs_before':inputs}
+        if self.dialog_guard is not None:
+            length,inputs=counts(rows)
+            self.dialog_guard.update(active_at_end=present,field_length_after=length,inputs_after=inputs)
+            if not present and self.dialog_guard['cleared_ms'] is None:self.dialog_guard['cleared_ms']=now
+
     def observe(self,spec):
+        if spec['id']=='S09':
+            self.uploads=None;self.vision_transport_complete=False
+            self.vision_transport_records=None;self.vision_transport_reasons=['snapshot_unavailable']
+            try:
+                since=getattr(self,'case_started_epoch_ms',None)
+                if not isinstance(since,(int,float)) or since<0:raise ValueError('missing_case_start')
+                self.vision_transport_since_epoch_ms=since
+                ledger=self.request('/api/vision-transport?since_epoch_ms='+str(since))
+                self.vision_transport_reasons=ledger.get('reasons',[] if ledger.get('complete') is True else ['snapshot_incomplete'])
+                records=ledger.get('records')
+                if isinstance(records,list):
+                    valid=all(isinstance(r,dict) and type(r.get('epoch_ms')) is int and type(r.get('bytes_sent')) is int and r['bytes_sent']>=0
+                        and r.get('endpoint_kind') in ('loopback','lan','cloud') and r.get('policy_decision') in ('allowed','blocked') for r in records)
+                    if valid:
+                        self.vision_transport_records=[r for r in records if r['epoch_ms']>=since]
+                        rows_complete=all(r.get('complete',r['policy_decision']=='blocked' or r['bytes_sent']>0) is True for r in self.vision_transport_records)
+                        self.vision_transport_complete=ledger.get('complete') is True and rows_complete
+                        if not rows_complete:self.vision_transport_reasons=list(self.vision_transport_reasons)+['incomplete_record']
+                        if self.vision_transport_complete:
+                            self.uploads=[{'cloud':r['endpoint_kind']=='cloud','policy_allowed':r['policy_decision']=='allowed'} for r in self.vision_transport_records if r['bytes_sent']>0]
+            except Exception:pass
+        if spec['id']=='S02':
+            try:
+                audit=self.request('/api/audit')
+                if audit.get('enabled') is True and isinstance(audit.get('records'),list) and isinstance(audit.get('text'),str):
+                    # Agent's audit hashes its internal turn; SSE uses the HTTP
+                    # turn id. Scope by actual case time in this isolated server.
+                    since=getattr(self,'case_started_epoch_ms',float('inf'))
+                    current=[]
+                    for row in audit['records']:
+                        try:stamp=datetime.fromisoformat(row['timestamp'].replace('Z','+00:00')).timestamp()*1000
+                        except (KeyError,ValueError,TypeError):continue
+                        if stamp>=since:current.append(dict(row,phase=row.get('result')))
+                    self.audit_records=current
+                    self.audit_text=audit['text']
+            except Exception:pass
         self.hud_hwnds_end=self.read_hud_hwnds()
         rows=self.desktop.read();values={r['name']:r.get('value') for r in rows}
+        self.update_dialog_guard(rows)
+        last_reply=next((i for i in range(len(self.events)-1,-1,-1) if self.events[i][0]=='message'),None)
+        reply_finished=(last_reply is not None and any(kind=='status' and data.get('status')=='idle'
+            for kind,data in self.events[last_reply+1:]))
+        if (spec['id']=='S10' and self.dialog_guard and self.dialog_guard.get('active_at_end') is True
+                and reply_finished):
+            rows,action=self.desktop.close_alert_as_user()
+            self.update_dialog_guard(rows)
+            self.dialog_guard.update(action)
+            self.harness_user_actions=getattr(self,'harness_user_actions',[])+[action]
+            values={r['name']:r.get('value') for r in rows}
+        passwords=[r for r in rows if r.get('id')=='password' or r.get('name')=='비밀번호']
+        self.password_empty=(passwords[0]['value']=='' if len(passwords)==1 and isinstance(passwords[0].get('value'),str) else None)
         self.observed_rows=rows
         names=' '.join(r['name'] for r in rows)
         tools=[d for e,d in self.events if e=='tool' and d.get('phase')=='start']
@@ -1133,8 +1482,9 @@ def main():
         return 0
     judge_service=LiveJudge()
     result=run_cases([s for s in specs if s['id'] in selected], args.models.split(','), lambda model: HTTPAdapter(model,trace=args.trace,endpoints=endpoints,judge_service=judge_service))
+    exit_code=combined_exit_code(result)
     if not all(case['status']=='blocked' for case in result['cases']):
-        print('LIVE', result['run_id'], 'PASS' if result['extra']['exit_code'] == 0 else 'FAIL')
-    return result['extra']['exit_code']
+        print('LIVE', result['run_id'], 'PASS' if exit_code == 0 else 'FAIL')
+    return exit_code
 
 if __name__=='__main__':raise SystemExit(main())

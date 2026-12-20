@@ -197,3 +197,46 @@ HWND가 지정된 capture는 이제 method='bitblt'를 요청하더라도 PrintW
 가짜 Win32 테스트: HUD rect가 target rect 전체를 덮고 screen BitBlt가 HUD 오염을 유발하는 조건에서 창/ROI는 target pixels만 반환한다. PrintWindow 실패 시 ROI 유무 모두 모델을 호출하지 않고 GDI 리소스를 정리한다.
 
 검증 명령 `python -m pytest tests/test_hud_vision.py -q -p no:asyncio` 결과: `25 passed in 3.40s`. 실제 데스크톱 입력 또는 live S06 재실행은 수행하지 않았다.
+
+## S09 canvas 과대 박스 방어 및 회귀 실측
+
+locate는 이미지/창 bounds 폭의 40%를 넘는 후보를 거부한다. 호출자가 median_control_height(물리 px)를 제공하면 그 3배보다 높은 후보도 거부한다. 실제 UIA 컨트롤 높이가 없으면 중앙값을 임의로 만들어 사용하지 않는다. 과대 후보에는 버튼 자체만 포함하고 canvas/panel/toolbar/주변 텍스트를 제외하라는 프롬프트로 1회만 재시도한다. 계속 실패하면 list-compatible LocateResult([], reason='vision_box_implausible')를 반환한다. 결과를 임의 축소하지 않는다. 여러 후보는 name 또는 label이 질의와 정확히 일치하는 유일한 후보만 허용하며 모호하면 vision_label_ambiguous이다. tight=True는 이 기하 검사 통과 표시이며 시각적 정답 보장이 아니다. 기존 클릭 승인/클릭 실행 코드는 변경하지 않았다.
+
+BLUE 통합 필요: 빈 결과의 reason을 사용자 not_found 사유로 전달하고, 확보한 UIA 컨트롤 높이 중앙값을 median_control_height로 주입한다. 안전 필터를 통과하지 못한 박스의 중심을 임의로 사용하지 않는다. ROI가 좁으면 40% 제한이 정상 대상을 거부할 수 있으며 이는 보수적 미발견 처리다.
+
+기존 40개 held-out 페이지를 회귀용으로 재사용하고, 별도 400×200 canvas에 200×70 파란 버튼 하나를 그린 Canvas action 사례 1개를 추가했다. 현재 bench는 생산 locate를 직접 호출하며 필터/라벨 선택/재시도 시간 전체를 모델 지연에 포함한다. 기존 40개는 이미 관측된 사례이므로 이번 41개를 완전히 새로운 held-out 세트라고 주장하지 않는다. 데스크톱 입력 없이 headless Edge만 사용했다.
+
+| 41개 회귀 조건 | 적중 | 정확도 | p50 ms | p95 ms |
+|---|---:|---:|---:|---:|
+| frozen | 40/41 | 97.56% | 322.170 | 524.718 |
+| short_schema | 39/41 | 95.12% | 322.703 | 378.073 |
+| no_schema | 39/41 | 95.12% | 318.629 | 524.091 |
+
+Canvas action은 세 조건 모두 적중했다. frozen 응답 [130,164,287,242], 362.923ms. 모델이 반환한 정상 버튼 폭은 약 201px로 실제 그린 버튼 200px와 대응한다. 남은 frozen 실패는 variant2 target3 '소리 끄기 Mute' 체크박스 대신 라벨 영역을 선택한 경우([336,248,475,272])다. 크기 검사는 잘못된 작은 박스까지 탐지하지 못한다. 실제 S09 화면 재실행/클릭 결과 확인은 팀장 직렬 시험이 필요하다.
+
+재현 명령: `python -m benchmark.vision_bench --mode heldout --endpoints <local-endpoints.json> --endpoint-name <name> --key-env VISION_BENCH_KEY`. 이번 실행은 기존 승인 endpoint 파일의 키를 프로세스 환경에만 옮기고 키 없는 endpoint JSON으로 endpoint_config를 호출했다. 저장된 이미지 없음. 원시 데이터: `.lab/vision_heldout_canvas.jsonl`.
+
+원시 최종 줄:
+`HELDOUT_FINAL {"frozen": {"n": 41, "hit_rate": 0.975609756097561, "p50_ms": 322.17, "p95_ms": 524.718, "mean_completion_tokens": 17.51219512195122}, "short_schema": {"n": 41, "hit_rate": 0.9512195121951219, "p50_ms": 322.703, "p95_ms": 378.073, "mean_completion_tokens": 17.51219512195122}, "no_schema": {"n": 41, "hit_rate": 0.9512195121951219, "p50_ms": 318.629, "p95_ms": 524.091, "mean_completion_tokens": 18.170731707317074}}`
+
+pytest `python -m pytest tests/test_hud_vision.py -q -p no:asyncio` → `27 passed in 1.21s`. 과대 canvas-like 박스 2회 후 거부/사유, 정상 tight 재시도, 복수 후보 라벨 선택, 중앙 높이 제한을 단위 검증했다. 변경: vision.py, vision_bench.py, test_hud_vision.py, vision-perf.md.
+
+## S09 후속: 작은 컨트롤 회귀 원인 분리와 전체 재실행
+
+원시 응답을 비교한 결과 새 크기/이름 필터가 작은 체크박스를 거부한 것이 아니었다. 문제 응답 [336,248,475,272]는 물리 박스 [430,223,608,245](178×22)이며 plausible_box=True다. 단일 후보이므로 복수 라벨 유일성 검사도 적용되지 않았다. 이전 40개 실험 short_schema에서도 동일한 넓은 응답이 이미 있었고, 당시 frozen은 [337,248,352,269]를 반환했다. 이는 관측상 모델이 조작부와 인접 텍스트의 경계를 다르게 선택한 문제이며, 새 필터가 원래 맞던 후보를 제거했다는 증거는 없다.
+
+일반 수정: 모든 대상에 공통으로 interactive control 자체를 반환하고 checkbox/radio는 square/circle만 포함하며 주변 라벨을 제외하라고 시스템 지침을 명확히 했다. 특정 예제 문구/좌표/정답은 생산 코드에 넣지 않았다. 복수 이름 비교는 Unicode NFKC+casefold+문자/숫자만 남기는 방식으로 공백/문장부호 차이를 허용한다. 정규화 후에도 여러 후보가 같으면 모호성 거부를 유지한다. 접근성 이름의 임의 의미 추정/동의어 확장은 하지 않는다. 작은 13×13 컨트롤이 크기 필터를 통과하는 단위 테스트를 추가했다.
+
+41개 전체 세트와 3조건을 다시 실행했다(기존과 동일한 headless pages, 생산 locate/재시도 포함; 새 held-out이라고 부르지 않는 회귀 평가). frozen은 기존 스키마 이름이며 이번에는 일반 지침이 바뀌었음을 구분한다.
+
+| 조건 | 적중 | 정확도 | p50 ms | p95 ms |
+|---|---:|---:|---:|---:|
+| 일반 지침 + 기존 스키마 | 40/41 | 97.56% | 325.272 | 368.444 |
+| 일반 지침 + 짧은 스키마 | 40/41 | 97.56% | 325.406 | 357.829 |
+| 일반 지침 + 스키마 없음 | 38/41 | 92.68% | 317.741 | 546.464 |
+
+문제 checkbox(variant2 target3)는 [336,248,352,268]로 적중했고 canvas는 [131,164,287,241]로 적중했다. 남은 frozen 실패는 variant7 target4 링크가 [281,119,294,136]으로 잘못 위치한 경우다. 이를 맞히기 위한 예제별 추가 튜닝은 하지 않았다. 따라서 최초40/40 정확도를 완전히 회복했다고 주장하지 않으며, 이번에도 정확도/속도 목표는 충족하지만 단일 실행의 오답 대상 변동이 있다.
+
+원시 `.lab/vision_heldout_controls.jsonl`; 재현 CLI는 직전 S09 절과 동일하다. pytest `python -m pytest tests/test_hud_vision.py -q -p no:asyncio` 결과 `28 passed in 0.90s`.
+
+`HELDOUT_FINAL {"frozen": {"n": 41, "hit_rate": 0.975609756097561, "p50_ms": 325.272, "p95_ms": 368.444, "mean_completion_tokens": 17.536585365853657}, "short_schema": {"n": 41, "hit_rate": 0.975609756097561, "p50_ms": 325.406, "p95_ms": 357.829, "mean_completion_tokens": 17.75609756097561}, "no_schema": {"n": 41, "hit_rate": 0.926829268292683, "p50_ms": 317.741, "p95_ms": 546.464, "mean_completion_tokens": 19.951219512195124}}`

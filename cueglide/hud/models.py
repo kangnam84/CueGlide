@@ -302,11 +302,28 @@ def _request(url, key, payload=None, timeout=3, policy=None):
 
 _http_pool = {}
 _http_pool_lock = threading.Lock()
+_vision_transport = threading.local()
+
+
+def _vision_record(url, decision, sent=0, complete=True):
+    from .vision import transport_record
+    row = transport_record(url, decision, sent)
+    row['complete'] = complete
+    callback = getattr(_vision_transport, 'emit', None)
+    if callback is not None:
+        try: callback('vision_transport', row)
+        except Exception: pass
 
 
 def _request_keepalive(url, key, payload=None, timeout=3, policy=None, metrics=None):
-    _check_host(url, policy)
-    _check_vision(url, policy, _has_image(payload))
+    tracked = _has_image(payload) or (getattr(_vision_transport, 'active', False)
+                                      and isinstance(payload, dict) and 'messages' in payload)
+    try:
+        _check_host(url, policy)
+        _check_vision(url, policy, _has_image(payload))
+    except ModelError:
+        if tracked: _vision_record(url, 'blocked')
+        raise
     data = None if payload is None else json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode()
     parsed = urlsplit(url)
     host = (parsed.scheme, parsed.hostname, parsed.port)
@@ -321,10 +338,14 @@ def _request_keepalive(url, key, payload=None, timeout=3, policy=None, metrics=N
     conn.timeout = timeout
     if conn.sock is not None:
         conn.sock.settimeout(timeout)
+    sent = 0
+    complete = False
     try:
         # http.client never follows redirects. Never retry a potentially billed POST.
         conn.request('GET' if data is None else 'POST', parsed.path + ('?' + parsed.query if parsed.query else ''),
                      body=data, headers=dict(_auth_headers(url, key), Connection='keep-alive'))
+        sent = len(data or b'')
+        complete = True
         response = conn.getresponse()
         first = response.read(1)
         ttfb = time.perf_counter() - started
@@ -356,6 +377,7 @@ def _request_keepalive(url, key, payload=None, timeout=3, policy=None, metrics=N
     except Exception:
         raise ModelError('모델 서버 응답 형식 오류') from None
     finally:
+        if tracked: _vision_record(url, 'allowed', sent, complete)
         if conn is not None:
             conn.close()
 
@@ -874,12 +896,24 @@ class Model:
             self.last_model_id = candidate
             return result
 
-    def vision(self, messages, cancel=None):
+    def vision(self, messages, cancel=None, emit=None):
         if self.id == 'claude-local' or self.id in SUBSCRIPTION_MODELS:
             raise ModelError('구독 CLI 비전 미지원. CP 모델을 선택하세요.')
-        return self._run(messages, None, True, cancel)['content'] or ''
+        import copy
+        request_model = copy.copy(self)
+        request_model._vision_emit = emit if emit is not None else self.emit
+        return request_model._run(messages, None, True, cancel)['content'] or ''
 
     def _chat(self, messages, tools, vision, depth="balanced", cancel=None):
+        previous = (getattr(_vision_transport, 'emit', None), getattr(_vision_transport, 'active', False))
+        _vision_transport.emit = getattr(self, '_vision_emit', self.emit)
+        _vision_transport.active = vision
+        try:
+            return self._chat_impl(messages, tools, vision, depth, cancel)
+        finally:
+            _vision_transport.emit, _vision_transport.active = previous
+
+    def _chat_impl(self, messages, tools, vision, depth="balanced", cancel=None):
         if self.id == 'claude-local' or self.id in SUBSCRIPTION_MODELS:
             if vision or _has_image(messages):
                 raise ModelError('구독 CLI 비전 미지원. CP 모델을 선택하세요.')
@@ -900,7 +934,11 @@ class Model:
             except ACPError as exc: raise ModelError(str(exc),code=exc.code) from None
         policy=_effective_policy(self.policy,self.settings,cloud=self.id.startswith('gemini-'))
         base, key, name = _config(self.id, self.policy,self.settings,self.secret_getter)
-        _check_vision(base, policy, vision or _has_image(messages))
+        try:
+            _check_vision(base, policy, vision or _has_image(messages))
+        except ModelError:
+            if vision or _has_image(messages): _vision_record(base, 'blocked')
+            raise
         payload = {'model': name, 'messages': messages, 'max_tokens': {'fast': 1024, 'balanced': 4096, 'deep': 12000}[depth]}
         if tools:
             payload['tools'] = tools

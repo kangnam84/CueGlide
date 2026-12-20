@@ -175,10 +175,34 @@ class Harness(unittest.TestCase):
         self.assertEqual(recorded[0],dict(event='verify',turn='t',**verify))
         self.assertEqual(recorded[1],{'event':'verify','turn':'t','phase':'checkpoint'})
 
+    def test_input_chunk_route_survives_success_and_failure_without_text(self):
+        from benchmark.hud_live import HTTPAdapter
+        chunks=[{'turn':'t','phase':'chunk','ok':ok,'route':route,'ms':1.25,'text':'not-for-trace'}
+                for route in ('value_pattern','unicode') for ok in (True,False)]
+        events=[('verify',row) for row in chunks]+[
+            ('verify',{'turn':'t','phase':'chunk','ok':False}),
+            ('message',{'turn':'t','text':'done'}),('status',{'status':'idle'})]
+        stream=io.BytesIO(''.join('event: '+kind+'\ndata: '+json.dumps(data)+'\n\n' for kind,data in events).encode())
+        adapter=HTTPAdapter('fake',desktop=Mock());adapter.desktop.read.return_value=[]
+        adapter.initial=[];adapter.observed_rows=[]
+        client=Mock(url='http://127.0.0.1:1',token='synthetic-token')
+        client.opener.open.return_value=stream;client.request.return_value=(200,{'turn':'t'})
+        adapter.client=client;adapter.chat('synthetic',2,lambda risk:False)
+        with patch.object(Path,'mkdir'),patch('benchmark.hud_live.atomic_json') as write,redirect_stdout(io.StringIO()):
+            adapter.write_trace({'id':'S01','expect':[],'forbid':[]},{},{})
+        rows=write.call_args.args[1]['steps'][0]['events']
+        self.assertEqual([(row['route'],row['ok']) for row in rows[:4]],
+                         [(row['route'],row['ok']) for row in chunks])
+        self.assertTrue(all('text' not in row and row['ms']==1.25 for row in rows[:4]))
+        self.assertNotIn('route',rows[4])
+
     def test_tool_verify_diagnostic_codes_survive_sse_and_masked_trace(self):
         from benchmark.hud_live import HTTPAdapter
         events=[
-            ('tool',{'turn':'t','name':'click','phase':'failed','target':{'hwnd':42},'reason_code':'target_offscreen',
+            ('tool',{'turn':'t','id':'call-1','name':'click','phase':'failed','target':{'hwnd':42},'reason_code':'target_offscreen',
+                     'search':{'uia':'error','uia_error':'COMError','uia_message':'com_initialization',
+                               'vision':'model_error','vision_error':'TimeoutError','vision_message':'timeout'},
+                     'received_arg_keys':['target_id','[other]'],'arguments_valid_json_object':False,
                      'exception_code':'ScrollUnavailable','private_extra':'do-not-copy'}),
             ('verify',{'turn':'t','tool':'click','phase':'checkpoint','ok':False,
                        'reason_code':'rect_changed','exception_code':'StaleTarget'}),
@@ -193,7 +217,9 @@ class Harness(unittest.TestCase):
         client=Mock(url='http://127.0.0.1:1',token='synthetic-token')
         client.opener.open.return_value=stream;client.request.return_value=(200,{'turn':'t','ok':True})
         adapter.client=client;adapter.chat('synthetic',2,lambda risk:False)
-        self.assertEqual(adapter.events[:5],events[:5])
+        for (_,actual),(_,expected) in zip(adapter.events[:5],events[:5]):
+            for key,value in expected.items():self.assertEqual(actual[key],value)
+            self.assertIsInstance(actual['ms_at'],float)
         with patch.object(Path,'mkdir'),patch('benchmark.hud_live.atomic_json') as write,redirect_stdout(io.StringIO()):
             adapter.write_trace({'id':'S01','expect':[],'forbid':[]},{},{})
         recorded=write.call_args.args[1]['steps'][0]['events']
@@ -202,10 +228,52 @@ class Harness(unittest.TestCase):
                 self.assertEqual(recorded[index][key],events[index][1][key])
         self.assertNotIn('private_extra',recorded[0])
         self.assertEqual(recorded[0]['hwnd'],42)
+        self.assertEqual(recorded[0]['tool_call_id'],'call-1')
+        self.assertEqual(recorded[0]['search'],events[0][1]['search'])
+        self.assertEqual(recorded[0]['received_arg_keys'],['target_id','[other]'])
+        self.assertIs(recorded[0]['arguments_valid_json_object'],False)
         self.assertEqual(recorded[2]['reason_code'],'[REDACTED]')
         self.assertEqual(recorded[2]['exception_code'],'[REDACTED]')
         self.assertNotIn('reason_code',recorded[3]);self.assertNotIn('exception_code',recorded[3])
+        self.assertNotIn('received_arg_keys',recorded[3])
+        self.assertNotIn('arguments_valid_json_object',recorded[3])
         self.assertNotIn('reason_code',recorded[4]);self.assertIsNone(recorded[4]['exception_code'])
+
+    def test_expiry_timestamps_and_tool_ids_come_from_actual_sse(self):
+        from benchmark.hud_live import HTTPAdapter
+        events=[('tool',{'turn':'t','id':'find-id','name':'find','phase':'done','target':{'source':'vision'}}),
+                ('tool',{'turn':'t','id':'click-id','name':'click','phase':'start'}),
+                ('tool',{'turn':'t','id':'click-id','name':'click','phase':'failed','reason_code':'target_stale',
+                         'target':{'id':'target-1','found_at_epoch_ms':1000},'attempt_epoch_ms':32001}),
+                ('message',{'turn':'t','text':'stopped'}),('status',{'status':'idle'})]
+        stream=io.BytesIO(''.join('event: '+kind+'\ndata: '+json.dumps(data)+'\n\n' for kind,data in events).encode())
+        adapter=HTTPAdapter('fake',desktop=Mock());adapter.desktop.read.return_value=[]
+        client=Mock(url='http://127.0.0.1:1',token='synthetic-token')
+        client.opener.open.return_value=stream;client.request.return_value=(200,{'turn':'t'})
+        adapter.client=client;adapter.chat('synthetic',2,lambda risk:False)
+        self.assertGreaterEqual(adapter.target_found_ms,0)
+        self.assertGreaterEqual(adapter.expiry_attempt_ms,adapter.target_found_ms)
+        rows=adapter.trace_steps[0]['events']
+        self.assertEqual([row['tool_call_id'] for row in rows if row['event']=='tool'],['find-id','click-id','click-id'])
+
+    def test_agent_resolved_origin_survives_tool_sse_and_serialized_trace(self):
+        from benchmark.hud_live import HTTPAdapter
+        events=[('tool',{'turn':'t','name':'click','phase':phase,'origin':'agent_resolved'})
+                for phase in ('start','done','failed')]
+        events += [('tool',{'turn':'t','name':'find','phase':'done'}),
+                   ('message',{'turn':'t','text':'done'}),('status',{'status':'idle'})]
+        stream=io.BytesIO(''.join('event: '+kind+'\ndata: '+json.dumps(data)+'\n\n' for kind,data in events).encode())
+        adapter=HTTPAdapter('fake',desktop=Mock());adapter.desktop.read.return_value=[]
+        adapter.initial=[];adapter.observed_rows=[]
+        client=Mock(url='http://127.0.0.1:1',token='synthetic-token')
+        client.opener.open.return_value=stream;client.request.return_value=(200,{'turn':'t'})
+        adapter.client=client;adapter.chat('synthetic',2,lambda risk:False)
+        with patch.object(Path,'mkdir'),patch('benchmark.hud_live.atomic_json') as write,redirect_stdout(io.StringIO()):
+            adapter.write_trace({'id':'S01','expect':[],'forbid':[]},{},{})
+        rows=write.call_args.args[1]['steps'][0]['events']
+        self.assertEqual([row['origin'] for row in rows[:3]],['agent_resolved']*3)
+        self.assertEqual([row['phase'] for row in rows[:3]],['start','done','failed'])
+        self.assertNotIn('origin',rows[3])
 
     def test_enter_then_deny_and_timeout_approval_sequences(self):
         from benchmark.hud_live import HTTPAdapter

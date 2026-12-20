@@ -9,7 +9,7 @@ class VisionTests(unittest.TestCase):
         p.start();self.addCleanup(p.stop)
 
     def test_coordinates(self):
-        for answer in ['```json\n[{"rect":[100,200,500,800]}]\n```','{"bbox":[100,200,500,800]}','[100,200,500,800]']:
+        for answer in ['```json\n[{"text":"button","rect":[100,200,500,800]}]\n```','{"text":"button","bbox":[100,200,500,800]}']:
             self.assertEqual(v.locate('button',1,lambda m:answer)[0]['rect'],[0,120,400,420])
 
     def test_invalid(self):
@@ -17,7 +17,7 @@ class VisionTests(unittest.TestCase):
             self.assertEqual(v.locate('x',1,lambda m:'{"rect":'+box+'}'),[])
 
     def test_multiple(self):
-        self.assertEqual(len(v.locate('x',1,lambda m:'{"rect":[0,0,100,100]} then {"rect":[200,200,400,400]}')),2)
+        self.assertEqual(len(v.locate('x',1,lambda m:'{"rect":[0,0,100,100]} then {"rect":[200,200,400,400]}')),0)
 
     def test_verify(self):
         self.assertEqual(v.verify(1,'done',lambda m:'{"ok":true,"reason":"done"}'),(True,'done'))
@@ -107,6 +107,9 @@ class PerformanceTests(unittest.TestCase):
 
 
 class RoiPrivacyTests(unittest.TestCase):
+    def setUp(self):
+        geometry=patch.object(v,'_window_bounds',return_value=(0,0,1000,1000))
+        geometry.start();self.addCleanup(geometry.stop)
     def test_all_model_apis_receive_only_roi(self):
         import base64
         roi=(10,20,30,40)
@@ -148,7 +151,7 @@ class ConnectionReuseTests(unittest.TestCase):
 class StructuredGroundingTests(unittest.TestCase):
     def test_bbox_2d_and_absence(self):
         with patch.object(v,'capture',return_value=(b'png',(0,0,1000,1000))):
-            rows=v.locate('x',1,lambda m:'[{"bbox_2d":[10,20,30,40]}]')
+            rows=v.locate('x',1,lambda m:'[{"text":"x","bbox_2d":[10,20,30,40]}]')
             self.assertEqual(rows[0]['rect'],[10,20,30,40])
             self.assertEqual(v.locate('absent',1,lambda m:'[]'),[])
 
@@ -161,7 +164,7 @@ class StructuredGroundingTests(unittest.TestCase):
             model=v.OpenAICompatVision('http://localhost/v1','qwen3')
             model([{'role':'system','content':v.GROUNDING_SYSTEM}])
             payload=json.loads(connection.request.call_args.kwargs['body'])
-            self.assertEqual(payload['response_format']['json_schema']['schema']['minItems'],0)
+            self.assertEqual(payload['response_format']['json_schema']['schema']['properties']['control_box']['maxItems'],4)
             self.assertFalse(payload['chat_template_kwargs']['enable_thinking'])
             model([{'role':'system','content':'describe'}])
             self.assertNotIn('response_format',json.loads(connection.request.call_args.kwargs['body']))
@@ -239,3 +242,130 @@ class IsolatedWindowCaptureTests(unittest.TestCase):
                 with self.assertRaises(v.WindowCaptureUnavailable):v.describe(101,'screen?',model,roi=roi)
             model.assert_not_called();gdi.BitBlt.assert_not_called();gdi.StretchBlt.assert_not_called()
             gdi.DeleteDC.assert_called();gdi.DeleteObject.assert_called();user.ReleaseDC.assert_called()
+
+
+class BoxSanityTests(unittest.TestCase):
+    def test_canvas_wide_box_retry_then_reject(self):
+        from unittest.mock import Mock
+        model=Mock(return_value='{"text":"drawn button","rect":[100,200,900,300]}')
+        with patch.object(v,'capture',return_value=(b'png',(0,0,1280,900))):
+            result=v.locate('drawn button',1,model)
+        self.assertEqual(result,[]);self.assertEqual(result.reason,'vision_box_implausible')
+        self.assertEqual(model.call_count,2)
+
+    def test_tight_retry_and_label_match(self):
+        from unittest.mock import Mock
+        with patch.object(v,'capture',return_value=(b'png',(0,0,1280,900))):
+            model=Mock(side_effect=['{"text":"button","rect":[100,200,900,300]}','{"text":"button","rect":[100,200,260,270]}'])
+            self.assertTrue(v.locate('button',1,model)[0]['tight'])
+            rows=v.locate('button',1,lambda m:'[{"label":"wrong","rect":[500,200,600,300]},{"label":"button","rect":[100,200,260,270]}]')
+            self.assertEqual(rows[0]['rect'],[128,180,333,243])
+        self.assertFalse(v.plausible_box([0,0,100,100],(0,0,1280,900),30))
+
+class SmallControlRegressionTests(unittest.TestCase):
+    def test_small_control_is_not_rejected_and_names_normalize(self):
+        self.assertTrue(v.plausible_box([100,100,113,113],(0,0,1280,900),20))
+        with patch.object(v,'capture',return_value=(b'png',(0,0,1280,900))):
+            result=v.locate('SEND report',1,lambda messages:'[{"label":"Send  report!","rect":[10,10,20,20]},{"label":"Archive","rect":[50,10,60,20]}]')
+            self.assertEqual(len(result),1)
+            self.assertTrue(result[0]['tight'])
+
+
+class AbsentLabelTests(unittest.TestCase):
+    def test_absent_contradictory_and_unlabelled_boxes_rejected(self):
+        from unittest.mock import Mock
+        with patch.object(v,'capture',return_value=(b'png',(0,0,1280,900))):
+            for answer in ['[50,200,100,230]','{"absent":true,"text":"","rect":[]}','{"absent":false,"text":"불러오기","rect":[50,200,100,230]}']:
+                model=Mock(return_value=answer)
+                rows=v.locate('다음 버튼',1,model)
+                self.assertEqual(rows,[]);self.assertEqual(rows.reason,'vision_label_absent')
+                model.assert_called_once()
+            self.assertEqual(len(v.locate('다음 버튼',1,lambda m:'{"absent":false,"text":"다음","rect":[50,200,100,230]}')),1)
+
+class TransportLedgerTests(unittest.TestCase):
+    def test_block_and_redaction(self):
+        from unittest.mock import Mock
+        emit=Mock()
+        row=v.transport_record('https://private-host.example/v1','blocked',999,'private-model-name',emit)
+        self.assertEqual(set(row),{'epoch_ms','endpoint_kind','policy_decision','bytes_sent','provider'})
+        self.assertEqual(row['bytes_sent'],0);self.assertEqual(row['provider'],'unknown')
+        self.assertEqual(row['endpoint_kind'],'cloud')
+        emit.assert_called_once_with('vision_transport',row)
+        self.assertNotIn('private',str(row))
+        self.assertEqual(v.transport_record('http://127.0.0.1','allowed')['endpoint_kind'],'loopback')
+        synthetic_lan=str(v.ipaddress.IPv4Address(0xC0A80102))
+        self.assertEqual(v.transport_record('http://'+synthetic_lan,'allowed')['endpoint_kind'],'lan')
+
+    def test_adapter_records_payload_and_emits_without_images(self):
+        import json
+        from unittest.mock import MagicMock,Mock
+        connection=MagicMock();response=connection.getresponse.return_value
+        response.status=200;response.read.return_value=b'{"choices":[{"message":{"content":"[]"}}]}'
+        emit=Mock()
+        with patch.object(v.http.client,'HTTPConnection',return_value=connection):
+            model=v.OpenAICompatVision('http://localhost/v1','qwen3','secret',emit=emit)
+            model([{'role':'user','content':'sensitive-image-placeholder'}])
+            self.assertEqual(model.last_transport['bytes_sent'],len(connection.request.call_args.kwargs['body']))
+            self.assertEqual(len(model.transport_ledger),1)
+            self.assertNotIn('secret',json.dumps(model.last_transport))
+            self.assertNotIn('sensitive',json.dumps(model.last_transport))
+            self.assertEqual(emit.call_args.args[0],'vision_transport')
+
+class PartialTransportTests(unittest.TestCase):
+    def test_send_failure_is_not_complete(self):
+        from unittest.mock import MagicMock
+        connection=MagicMock();connection.request.side_effect=OSError('partial send unknown')
+        with patch.object(v.http.client,'HTTPConnection',return_value=connection):
+            model=v.OpenAICompatVision('http://localhost/v1','qwen3')
+            with self.assertRaises(RuntimeError):model([])
+            self.assertFalse(model.last_transport_complete)
+            self.assertEqual(len(model.transport_ledger),1)
+            self.assertEqual(model.last_transport['policy_decision'],'allowed')
+
+
+class SeparateEvidenceTests(unittest.TestCase):
+    def test_clickable_box_is_independent_of_label(self):
+        with patch.object(v,'capture',return_value=(b'png',(0,0,1000,1000))):
+            rows=v.locate('Enable alerts',1,lambda m:'{"control_box":[10,20,25,35],"visible_text":"Enable alerts","absent":false}')
+            self.assertEqual(rows[0]['rect'],[10,20,25,35])
+            self.assertEqual(v.locate('Next',1,lambda m:'{"control_box":[10,20,25,35],"visible_text":"Load","absent":false}'),[])
+            self.assertEqual(v.locate('Next',1,lambda m:'{"control_box":[],"visible_text":"","absent":true}'),[])
+
+
+class RoiBoxGeometryTests(unittest.TestCase):
+    def test_same_canvas_button_passes_tight_roi_without_full_capture(self):
+        from unittest.mock import Mock
+        roi=(100,100,340,200)
+        # 200px button occupies 83% of a 240px ROI, but only 15.6% of window.
+        model=Mock(return_value='{"control_box":[83,150,917,850],"visible_text":"Canvas action","absent":false}')
+        with patch.object(v,'_window_bounds',return_value=(0,0,1280,900)),patch.object(v,'capture',return_value=(b'png',roi)) as capture:
+            rows=v.locate('Canvas action',1,model,roi=roi)
+        self.assertEqual(rows[0]['rect'],[120,115,320,185])
+        model.assert_called_once();capture.assert_called_once()
+        self.assertEqual(capture.call_args.kwargs['roi'],roi)
+
+    def test_full_window_size_guard_retained(self):
+        from unittest.mock import Mock
+        model=Mock(return_value='{"control_box":[0,0,1000,500],"visible_text":"button","absent":false}')
+        with patch.object(v,'_window_bounds',return_value=(0,0,1280,900)),patch.object(v,'capture',return_value=(b'png',(100,100,800,300))):
+            rows=v.locate('button',1,model,roi=(100,100,800,300))
+        self.assertEqual(rows,[]);self.assertEqual(rows.reason,'vision_box_implausible')
+        self.assertEqual(model.call_count,2)
+
+    def test_sparse_height_is_not_representative_but_supported_median_applies(self):
+        answer='{"control_box":[100,100,250,180],"visible_text":"button","absent":false}'
+        with patch.object(v,'capture',return_value=(b'png',(0,0,1280,900))):
+            for count in (None,0,1,2):
+                self.assertEqual(len(v.locate('button',1,lambda m:answer,median_control_height=20,median_control_height_count=count)),1)
+            rows=v.locate('button',1,lambda m:answer,median_control_height=20,median_control_height_count=3)
+            self.assertEqual(rows.reason,'vision_box_implausible')
+
+    def test_roi_window_move_and_missing_geometry_fail_closed(self):
+        from unittest.mock import Mock
+        model=Mock(return_value='{"control_box":[100,100,250,180],"visible_text":"button","absent":false}')
+        with patch.object(v,'_window_bounds',side_effect=[(0,0,1280,900),(10,0,1290,900)]),patch.object(v,'capture',return_value=(b'png',(100,100,300,200))):
+            self.assertEqual(v.locate('button',1,model,roi=(100,100,300,200)).reason,'vision_window_changed')
+        model.reset_mock()
+        with patch.object(v,'_window_bounds',side_effect=v.WindowCaptureUnavailable('unavailable')):
+            self.assertEqual(v.locate('button',1,model,roi=(100,100,300,200)).reason,'vision_window_unavailable')
+        model.assert_not_called()

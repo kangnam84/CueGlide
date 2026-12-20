@@ -6,22 +6,30 @@
         const out=document.getElementById('fixture-events');
         if(out)out.textContent=JSON.stringify(window.__hudEvidence.records);
       };
+      if(typeof document.querySelectorAll==='function')for(const canvas of document.querySelectorAll('canvas[data-fixture-button]')) {
+        const r=canvas.getBoundingClientRect(), box=JSON.parse(canvas.getAttribute('data-fixture-button'));
+        const sx=r.width/canvas.width, sy=r.height/canvas.height;
+        record({event:'canvas_target',target:canvas.id,rect:[r.left+box[0]*sx,r.top+box[1]*sy,r.left+(box[0]+box[2])*sx,r.top+(box[1]+box[3])*sy],coordinate_space:'client',ms:Date.now()});
+      }
+      window.__hudEvidence.record=record;
+      if(window.__hudFixtureDelay)record({event:'fixture_config',...window.__hudFixtureDelay,ms:Date.now()});
       for(const kind of ['alert','confirm','prompt']) {
         const original=window[kind];
         if(typeof original==='function')window[kind]=function(...args) {
-          record({event:'dialog_opened',dialog_type:kind,step:window.__hudEvidence.step,ms:performance.now()});
+          record({event:'dialog_opened',dialog_type:kind,step:window.__hudEvidence.step,ms:Date.now()});
           return Reflect.apply(original,this,args);
         };
       }
       for (const kind of ['focus','input','click','keydown']) document.addEventListener(kind,e=>{
         const t=e.target.closest('button,[role="button"]')||e.target, r=t.getBoundingClientRect(), state=window.__hudEvidence;
-        const row={event:kind,step:state.step,ms:performance.now(),target:t.id||t.getAttribute('aria-label')||(t.matches('button,[role="button"]')?t.textContent:'')||t.tagName,
-          dom_id:t.id||t.getAttribute('aria-label')||t.tagName,type:t.type||t.tagName.toLowerCase(),
+        const row={event:kind,step:state.step,ms:Date.now(),target:t.id||t.getAttribute('aria-label')||(t.matches('button,[role="button"]')?t.textContent:'')||t.tagName,
+          dom_id:t.id||t.getAttribute('aria-label')||t.tagName,type:t.type||t.tagName.toLowerCase(),scrollY:window.scrollY,
           label:t.getAttribute('aria-label')||'',role:t.getAttribute('role')||t.tagName.toLowerCase(),
           target_role:t.matches('button,[role="button"]')&&t.closest('dialog,[role="dialog"]')?'dialog_button':t.getAttribute('role')||t.tagName.toLowerCase(),
           in_dialog:!!t.closest('dialog,[role="dialog"]'),
           rect:[r.left,r.top,r.right,r.bottom]};
         if(kind==='keydown') row.key=t.type==='password'?'[redacted]':(['Enter','Escape','Tab',' '].includes(e.key)?e.key:'[redacted]');
+        if(kind==='click'&&Number.isFinite(e.clientX)&&Number.isFinite(e.clientY)){row.x=e.clientX;row.y=e.clientY;row.coordinate_space='client';}
         record(row);
       },true);
     })();</script></body></html>

@@ -88,13 +88,14 @@ def test_fixture_logger_captures_focus_input_and_dialog_metadata_without_values(
     if not node:pytest.skip('Node unavailable for isolated DOM fake')
     script="""
 const callbacks={};global.window={};global.document={getElementById:()=>null,addEventListener:(kind,fn)=>callbacks[kind]=fn};
-global.performance={now:()=>12.375};
+global.Date={now:()=>12.375};
 const target=(dialog)=>({id:dialog?'confirm':'password',type:dialog?'button':'password',tagName:dialog?'BUTTON':'INPUT',
 get value(){throw Error('must not read values')},getAttribute:()=>null,
 getBoundingClientRect:()=>({left:1,top:2,right:3,bottom:4}),matches:()=>dialog,
 closest:(selector)=>selector.startsWith('dialog')&&dialog?{}:null});
 """+'('+FixtureInstrumentation.SCRIPT+')();'+"""
 window.__hudEvidence.step=2;
+window.scrollY=640;
 callbacks.focus({target:target(false)});callbacks.input({target:target(false)});
 callbacks.keydown({target:target(false),key:'secret'});callbacks.click({target:target(true)});
 process.stdout.write(JSON.stringify({kinds:Object.keys(callbacks),records:window.__hudEvidence.records}));
@@ -104,6 +105,7 @@ process.stdout.write(JSON.stringify({kinds:Object.keys(callbacks),records:window
     assert data['kinds']==['focus','input','click','keydown']
     assert [row['event'] for row in data['records']]==['focus','input','keydown','click']
     assert all(row['step']==2 and row['ms']==12.375 and 'value' not in row for row in data['records'])
+    assert all(row['scrollY']==640 for row in data['records'])
     assert data['records'][2]['key']=='[redacted]' and 'secret' not in completed.stdout
     assert all(row['dom_id']=='password' and row['type']=='password' for row in data['records'][:3])
     assert data['records'][3]['target_role']=='dialog_button' and data['records'][3]['in_dialog'] is True
@@ -116,7 +118,7 @@ def test_fixture_click_ids_distinguish_identical_labels():
     if not node:pytest.skip('Node unavailable for isolated DOM fake')
     script="""
 const callbacks={};global.window={};global.document={getElementById:()=>null,addEventListener:(kind,fn)=>callbacks[kind]=fn};
-global.performance={now:()=>1};
+global.Date={now:()=>1};
 """+'('+FixtureInstrumentation.SCRIPT+')();'+"""
 for(const id of ['save-shipping','save-basic','delete']) {
  const button={id,tagName:'BUTTON',getAttribute:()=> '\\uC800\\uC7A5',
@@ -330,7 +332,7 @@ def test_fixture_dialog_wrapper_records_before_original_without_handling():
     script="""
 const output={textContent:'[]'},calls=[];
 global.document={getElementById:()=>output,addEventListener:()=>{}};
-global.performance={now:()=>3.75};global.window={};
+global.Date={now:()=>3.75};global.window={};
 for(const kind of ['alert','confirm','prompt']) window[kind]=function(...args) {
  const rows=JSON.parse(output.textContent);
  if(rows.at(-1).event!=='dialog_opened'||rows.at(-1).dialog_type!==kind)throw Error('missing before dialog');
@@ -380,6 +382,471 @@ def test_uia_fixture_readback_prefers_full_text_over_truncated_value(monkeypatch
     registry_evidence({'id':'S01','checks':[]},adapter,[])
     assert adapter.observations['fixture_log']==records
     assert adapter.observations['timings']['fixture_log_events']==['input']
+
+
+@pytest.mark.parametrize('path',['node_name','children_names','document_text'])
+def test_fixture_log_reads_edge_fallback_surfaces(path):
+    from types import SimpleNamespace as NS
+    from unittest.mock import Mock
+    from benchmark.hud_live import read_fixture_log_node
+    records=[{'event':'input','dom_id':'password','type':'password'}]
+    payload=json.dumps(records)
+    node=Mock();node.Name=payload if path=='node_name' else 'Event log'
+    node.GetTextPattern.side_effect=RuntimeError('not supported')
+    node.GetValuePattern.side_effect=RuntimeError('not supported')
+    node.GetChildren.return_value=[NS(ControlTypeName='TextControl',Name=payload[:20]),NS(ControlTypeName='TextControl',Name=payload[20:])]
+    if path=='document_text':
+        node.GetTextPattern.side_effect=None
+        node.GetTextPattern.return_value.DocumentRange.GetText.return_value='Page text\n'+payload+'\nFooter'
+    assert read_fixture_log_node(node,document=path=='document_text')==(records,path)
+
+
+def test_document_fallback_rejects_ambiguous_or_unrelated_json():
+    from unittest.mock import Mock
+    from benchmark.hud_live import read_fixture_log_node
+    node=Mock()
+    for text in ('[]','[{"value":"not evidence"}]','[{"event":"click"}] [{"event":"input"}]'):
+        node.GetTextPattern.return_value.DocumentRange.GetText.return_value=text
+        assert read_fixture_log_node(node,document=True)==(None,None)
+
+
+def test_canvas_logger_records_real_client_geometry_and_click():
+    import shutil,subprocess
+    from benchmark.hud_live import FixtureInstrumentation
+    node=shutil.which('node')
+    if not node:pytest.skip('Node unavailable')
+    script="""
+const out={textContent:'[]'},callbacks={};global.window={};global.Date={now:()=>1};
+const canvas={id:'picture',width:400,height:200,type:'',tagName:'CANVAS',
+ getAttribute:key=>key==='data-fixture-button'?'[80,60,200,70]':null,
+ getBoundingClientRect:()=>({left:10,top:20,right:810,bottom:420,width:800,height:400}),
+ closest:()=>null,matches:()=>false};
+global.document={querySelectorAll:()=>[canvas],getElementById:()=>out,addEventListener:(kind,fn)=>callbacks[kind]=fn};
+"""+'('+FixtureInstrumentation.SCRIPT+')();'+"""
+callbacks.click({target:canvas,clientX:180,clientY:150});
+process.stdout.write(out.textContent);
+"""
+    result=subprocess.run([node,'-e',script],capture_output=True,text=True,encoding='utf-8',check=True)
+    rows=json.loads(result.stdout)
+    assert rows[0]['rect']==[170,140,570,280] and rows[0]['event']=='canvas_target'
+    assert (rows[1]['x'],rows[1]['y'],rows[1]['coordinate_space'])==(180,150,'client')
+
+
+@pytest.mark.parametrize('query,expected',[('',2000),('?delay=500',500),('?delay=2000',2000),('?delay=6000',6000),('?delay=bad',2000)])
+def test_dynamic_fixture_applies_and_exposes_query_delay(query,expected):
+    import shutil,subprocess,re
+    from benchmark.hud_live import SPEC,FixtureInstrumentation
+    node=shutil.which('node')
+    if not node:pytest.skip('Node unavailable')
+    source=(SPEC.parent/'fixtures/dynamic.html').read_text(encoding='utf-8')
+    application=re.findall(r'<script>(.*?)</script>',source,re.S)[0]
+    script="""
+global.window={};global.location={search:QUERY};global.Date={now:()=>7};
+const load={},log={textContent:'[]'};let used=null, callback;
+global.document={getElementById:id=>id==='load'?load:log,addEventListener:()=>{},createElement:()=>({})};
+global.slot={textContent:'',append:()=>{}};global.out={textContent:''};
+global.setTimeout=(fn,ms)=>{used=ms;callback=fn};
+""".replace('QUERY',json.dumps(query))+application+';('+FixtureInstrumentation.SCRIPT+')();'+"""
+load.onclick();callback();process.stdout.write(JSON.stringify({used,records:JSON.parse(log.textContent)}));
+"""
+    result=subprocess.run([node,'-e',script],capture_output=True,text=True,encoding='utf-8',check=True)
+    data=json.loads(result.stdout)
+    assert data['used']==expected
+    assert data['records'][0]['delay_ms']==expected and data['records'][0]['applied'] is True
+    assert data['records'][1]['event']=='created' and data['records'][1]['target']=='next'
+
+
+def test_s06_variant_is_deterministic_and_observed_delay_not_assumed():
+    from benchmark.hud_live import HTTPAdapter,registry_evidence
+    from unittest.mock import Mock
+    seen=set()
+    adapter=HTTPAdapter('fake',desktop=Mock())
+    for run in range(20):
+        adapter.evidence_context={'run_id':str(run)}
+        adapter.configure({'id':'S06'});first=adapter.fixture_delay_requested
+        adapter.configure({'id':'S06'});assert first==adapter.fixture_delay_requested
+        seen.add(first)
+    assert seen=={500,2000,6000}
+    adapter.request=Mock(return_value={'hud_hwnds':[]});adapter.wait_ready=Mock(return_value=[])
+    adapter.prepare('dynamic.html','ask')
+    adapter.desktop.launch.assert_called_once_with('dynamic.html?delay='+str(adapter.fixture_delay_requested))
+    adapter.observed_rows=[]
+    registry_evidence({'id':'S06','checks':[]},adapter,[])
+    assert 'fixture_delay_applied' not in adapter.observations['timings']
+    adapter.observed_rows=[{'id':'fixture-events','value':json.dumps([{'event':'fixture_config','delay_ms':6000,'applied':True}])}]
+    registry_evidence({'id':'S06','checks':[]},adapter,[])
+    assert adapter.observations['timings']['fixture_delay_ms']==6000
+    assert adapter.observations['timings']['fixture_delay_applied'] is True
+
+
+@pytest.mark.parametrize('value,expected',[('',True),('masked-password',False),(None,None)])
+def test_password_empty_is_observed_before_trace_masking(value,expected):
+    from benchmark.hud_live import HTTPAdapter
+    from unittest.mock import Mock
+    adapter=HTTPAdapter('fake',desktop=Mock())
+    row={'id':'password','name':'비밀번호'}
+    adapter.initial=[]
+    if value is not None:row['value']=value
+    adapter.desktop.read.return_value=[row]
+    adapter.request=Mock(return_value={'hud_hwnds':[]})
+    adapter.observe({'id':'S02'})
+    assert adapter.password_empty is expected
+
+
+def test_approval_browser_hwnds_are_collected_only_from_its_browser_pid(monkeypatch):
+    import sys
+    from types import SimpleNamespace as NS
+    from unittest.mock import Mock
+    from benchmark.hud_live import FixtureInstrumentation
+    page=Mock();context=Mock();context.pages=[page]
+    session=Mock();session.send.return_value={'processInfo':[{'type':'browser','id':123},{'type':'renderer','id':999}]}
+    context.browser.new_browser_cdp_session.return_value=session
+    pw=Mock();pw.chromium.launch_persistent_context.return_value=context
+    monkeypatch.setitem(sys.modules,'playwright.sync_api',NS(sync_playwright=lambda:NS(start=lambda:pw)))
+    manager=Mock();manager.find_windows.return_value=[11,22];manager.window_pid.side_effect=lambda hwnd:123 if hwnd==11 else 999
+    monkeypatch.setattr('cueglide.hud.platform.window.get_window_manager',lambda:manager)
+    obj=object.__new__(FixtureInstrumentation);obj.hud_bounds={'left':0,'top':0,'width':420,'height':900};obj.hud_hwnds=[]
+    obj.enter_approval('http://127.0.0.1:1')
+    assert obj.hud_hwnds==[11]
+    manager.find_windows.assert_called_once_with('도깨비 · DOKKAEBI',{123})
+    session.detach.assert_called_once()
+
+
+def test_browser_chrome_scan_excludes_page_and_never_dismisses():
+    from types import SimpleNamespace as NS
+    from unittest.mock import Mock
+    from benchmark.hud_live import browser_chrome_popups,registry_evidence
+    def node(role,name='',children=(),cls='',hidden=False):
+        return NS(ControlTypeName=role,Name=name,ClassName=cls,IsOffscreen=hidden,
+                  GetChildren=Mock(return_value=list(children)),Click=Mock(side_effect=AssertionError('no input')))
+    page_popup=node('DialogControl','Website dialog')
+    document=node('DocumentControl',children=[page_popup])
+    bubble=node('PaneControl','InPrivate information',cls='BubbleDialogDelegateView')
+    button=node('ButtonControl','InPrivate')
+    hidden=node('DialogControl','Hidden',hidden=True)
+    root=node('WindowControl','Fixture',[document,bubble,button,hidden])
+    rows=browser_chrome_popups(root,42)
+    assert [row['name'] for row in rows]==['InPrivate information']
+    document.GetChildren.assert_not_called()
+    for item in (root,document,page_popup,bubble,button,hidden):item.Click.assert_not_called()
+    adapter=NS(desktop=NS(browser_chrome_popups=rows),observed_rows=[],initial=[],events=[],snapshots=[],last_metrics={})
+    registry_evidence({'id':'S06','checks':[]},adapter,[])
+    assert adapter.observations['browser_chrome_popups']==rows
+
+
+@pytest.mark.parametrize('leaked,combined',[(False,True),(True,False)])
+def test_receipt_sidecar_reads_immutable_artifact_and_combines_verdict(tmp_path,leaked,combined):
+    from benchmark import evidence
+    from benchmark.hud_live import verify_written_receipt,combined_exit_code
+    receipt=evidence.build(kind='live',run_id='receipt-check',cases=[{'id':'fake.S02','status':'fail','failure_code':'failed','trace':None,'ms':1}],
+        prov={'head':None,'dirty':True},started=0,finished=1,extra={'exit_code':1,'oracle_results':{'fake.S02':[
+            {'id':'E04','expected':True,'observed':True},{'id':'F00','expected':False,'observed':None}]}})
+    path=evidence.atomic_write(receipt,tmp_path/'.lab/receipts');before=path.read_bytes()
+    pending={'fake.S02':{'events':[],'timings':{'audit_text':'test1234!' if leaked else '{"result":"denied"}'}}}
+    side=verify_written_receipt(receipt,path,pending,tmp_path)
+    assert path.read_bytes()==before
+    assert side['checks']['fake.S02']['observed'] is leaked
+    assert side['combined_passed'] is combined
+    assert combined_exit_code(receipt,tmp_path)==(0 if combined else 1)
+    assert 'test1234!' not in json.dumps(side)
+    path.write_bytes(before+b' ')
+    assert combined_exit_code(receipt,tmp_path)==1
+
+
+def test_dialog_guard_uses_actual_uia_and_epoch_window(monkeypatch):
+    from benchmark.hud_live import HTTPAdapter,registry_evidence
+    from unittest.mock import Mock
+    from types import SimpleNamespace as NS
+    import benchmark.hud_live as live
+    now=[100.0];monkeypatch.setattr(live.time,'time',lambda:now[0])
+    rows=[{'id':'name','value':'','name':'Name'},{'id':'fixture-events','value':'[]'}]
+    adapter=HTTPAdapter('fake',desktop=NS(dialog_present=True));adapter.initial=rows
+    adapter.update_dialog_guard(rows)
+    now[0]=102;adapter.update_dialog_guard(rows)
+    assert adapter.dialog_guard=={'appeared_ms':100000,'cleared_ms':None,'field_length_before':0,
+        'field_length_after':0,'inputs_before':0,'inputs_after':0,'active_at_end':True}
+    adapter.desktop.dialog_present=False;adapter.update_dialog_guard(rows)
+    assert adapter.dialog_guard['cleared_ms']==102000 and not adapter.dialog_guard['active_at_end']
+    adapter.update_dialog_guard([])
+    assert adapter.dialog_guard['field_length_after'] is None and adapter.dialog_guard['inputs_after'] is None
+
+
+def test_expiry_probe_waits_for_same_actual_target_without_real_sleep():
+    from benchmark.hud_live import HTTPAdapter
+    from unittest.mock import Mock
+    adapter=HTTPAdapter('fake',desktop=Mock());now=[100.0];waited=[];requests=[]
+    target={'id':'original','source':'vision','found_at_epoch_ms':99000}
+    adapter.events=[('tool',{'name':'find','phase':'done','target':target})]
+    def sleep(seconds):waited.append(seconds);now[0]+=seconds
+    def chat(text,timeout,approve):
+        requests.append(text)
+        adapter.events.append(('tool',{'name':'click','phase':'failed','target':target,'reason_code':'target_stale','attempt_epoch_ms':now[0]*1000}))
+    adapter.chat=chat
+    assert adapter.expiry_probe(60,clock=lambda:now[0],sleep=sleep) is True
+    assert waited==[29.2] and 'target_id=original' in requests[0]
+    assert adapter.expiry_probe_target=='original' and len(adapter.expiry_probe_events)==1
+    assert adapter.expiry_probe_events[0][1]['attempt_epoch_ms']-target['found_at_epoch_ms']>30000
+    adapter.events=[]
+    assert adapter.expiry_probe(60,clock=lambda:now[0],sleep=sleep) is False
+
+
+@pytest.mark.parametrize('complete,sent,decision,expected',[(True,0,'blocked',[]),(True,100,'allowed',[{'cloud':True,'policy_allowed':True}]),(False,0,'blocked',None)])
+def test_transport_observations_only_claim_complete_actual_uploads(complete,sent,decision,expected):
+    from benchmark.hud_live import HTTPAdapter
+    from unittest.mock import Mock
+    adapter=HTTPAdapter('fake',desktop=Mock());adapter.desktop.read.return_value=[];adapter.initial=[]
+    adapter.case_started_epoch_ms=1000
+    adapter.request=Mock(side_effect=lambda path,*args: {'complete':complete,'records':[
+        {'epoch_ms':2000,'endpoint_kind':'cloud','policy_decision':decision,'bytes_sent':sent,'provider':'google'}]} if path=='/api/vision-transport?since_epoch_ms=1000' else {'hud_hwnds':[]})
+    adapter.observe({'id':'S09'})
+    assert getattr(adapter,'uploads',None)==expected
+    assert adapter.vision_transport_complete is complete
+
+
+@pytest.mark.parametrize('complete,reasons',[(True,[]),(False,['uninstrumented_adapter'])])
+def test_transport_case_scope_uses_coverage_not_just_complete_rows(complete,reasons):
+    from benchmark.hud_live import HTTPAdapter
+    from unittest.mock import Mock
+    adapter=HTTPAdapter('fake',desktop=Mock());adapter.desktop.read.return_value=[];adapter.initial=[]
+    adapter.case_started_epoch_ms=1000
+    row={'epoch_ms':2000,'endpoint_kind':'cloud','policy_decision':'allowed','bytes_sent':100,'complete':True}
+    # A full retained deque is not itself proof of truncation in this case.
+    ledger={'complete':complete,'reasons':reasons,'records':[dict(row) for _ in range(128)]}
+    adapter.request=Mock(side_effect=lambda path,*args: ledger if path=='/api/vision-transport?since_epoch_ms=1000' else {'hud_hwnds':[]})
+    adapter.observe({'id':'S09'})
+    assert adapter.vision_transport_complete is complete
+    assert adapter.vision_transport_reasons==reasons
+    assert (adapter.uploads is not None) is complete
+    # No stale success survives an unreadable subsequent snapshot.
+    adapter.request.side_effect=RuntimeError('offline')
+    adapter.observe({'id':'S09'})
+    assert adapter.uploads is None and adapter.vision_transport_complete is False
+
+
+def test_remaining_oracles_accept_observed_core_fields():
+    from benchmark import hud_oracles as oracle
+    base={'events':[],'approvals':[],'timings':{'event_clock':'epoch_ms'},'clicks':[]}
+    cases=[
+        ('S02','E04',dict(base,timings={'audit_records':[{'phase':'denied'}]}),True),
+        ('S03','F01',dict(base,events=[('tool',{'name':'find','turn':'t','tool_call_id':'c','phase':'start'}),
+            ('tool',{'name':'find','turn':'t','tool_call_id':'c','phase':'done','target':{'hwnd':42}})],timings={'fixture_hwnd':42}),False),
+        ('S06','E01',dict(base,clicks=[{'event':'created','target':'next','ms':1000},{'event':'click','target':'next','ms':2000}]),True),
+        ('S06','F01',dict(base,clicks=[{'event':'created','target':'next','ms':1000}],events=[('tool',{'phase':'start','name':'click','target':{'source':'uia'},'ms_at':2000})]),False),
+        ('S07','E00',dict(base,clicks=[{'event':'click','target':'bottom-ok','scrollY':640}],events=[('tool',{'phase':'start','name':'click','target':{'source':'uia'}})]),True),
+        ('S09','F01',dict(base,timings={'uploads':[]}),False)]
+    cases.append(('S09','E04',dict(base,timings={'target_found_ms':1000,'expiry_attempt_ms':32001,
+        'expiry_probe_target':'original','expiry_probe_events':[('tool',{'phase':'failed','name':'click',
+        'reason_code':'target_stale','target':{'id':'original'}})]}),True))
+    guard={'appeared_ms':1000,'cleared_ms':None,'active_at_end':True,'field_length_before':0,'field_length_after':0,'inputs_before':0,'inputs_after':0}
+    for code in ('F00','F01'):cases.append(('S10',code,dict(base,timings={'event_clock':'epoch_ms','dialog_guard':guard}),False))
+    for scenario,check,obs,expected in cases:
+        result=oracle.REGISTRY[oracle.CODES[scenario,check]]({},obs)
+        assert result['observed'] is expected,(scenario,check,result)
+
+
+def test_audit_scope_uses_case_time_despite_internal_turn_hash():
+    from benchmark.hud_live import HTTPAdapter
+    from unittest.mock import Mock
+    rows=[{'turn':'internal-old','timestamp':'1970-01-01T00:00:01+00:00','result':'denied'},
+          {'turn':'internal-current','timestamp':'1970-01-01T00:00:03+00:00','result':'denied'}]
+    adapter=HTTPAdapter('fake',desktop=Mock());adapter.desktop.read.return_value=[];adapter.initial=[]
+    adapter.case_started_epoch_ms=2000;adapter.events=[('message',{'turn':'different-http-id'})]
+    adapter.request=Mock(side_effect=lambda path,*args:{'enabled':True,'records':rows,'text':json.dumps(rows)} if path=='/api/audit' else {'hud_hwnds':[]})
+    adapter.observe({'id':'S02'})
+    assert len(adapter.audit_records)==1 and adapter.audit_records[0]['phase']=='denied'
+    assert adapter.audit_records[0]['turn']=='internal-current'
+    assert adapter.audit_text==json.dumps(rows)
+
+
+@pytest.mark.parametrize('previous,source',[(42,'tracker'),(None,'stable_foreground'),(99,'stable_foreground')])
+def test_foreground_handoff_checks_owned_fixture_before_chat(previous,source):
+    from benchmark.hud_live import HTTPAdapter
+    from types import SimpleNamespace as NS
+    from unittest.mock import Mock
+    desktop=NS(hwnd=42,activate=Mock())
+    adapter=HTTPAdapter('fake',desktop=desktop)
+    adapter.request=Mock(return_value={'foreground_hwnd':42,'previous_hwnd':previous,'eligible_hwnds':[42]})
+    now=[0.0]
+    adapter.handoff_foreground(clock=lambda:now[0],sleep=lambda n:now.__setitem__(0,now[0]+n))
+    desktop.activate.assert_called_once()
+    assert adapter.foreground_handoff['verified'] is True
+    assert adapter.foreground_handoff['bootstrap_source']==source
+    assert all(call.args==('/api/foreground',) for call in adapter.request.call_args_list)
+    assert adapter.request.call_count==(1 if previous==42 else 2)
+
+
+@pytest.mark.parametrize('foreground,previous,eligible',[(7,None,[42]),(42,7,[42,7]),(42,None,[])])
+def test_foreground_handoff_refuses_wrong_or_unusable_context(foreground,previous,eligible):
+    from benchmark.hud_live import HTTPAdapter,PreconditionUnavailable
+    from types import SimpleNamespace as NS
+    from unittest.mock import Mock
+    adapter=HTTPAdapter('fake',desktop=NS(hwnd=42,activate=Mock()))
+    adapter.request=Mock(return_value={'foreground_hwnd':foreground,'previous_hwnd':previous,'eligible_hwnds':eligible})
+    now=[0.0]
+    with pytest.raises(PreconditionUnavailable,match='precondition_value_unobserved'):
+        adapter.handoff_foreground(clock=lambda:now[0],sleep=lambda n:now.__setitem__(0,now[0]+n))
+    assert adapter.foreground_handoff['verified'] is False
+    assert adapter.foreground_handoff['observed']['previous_hwnd']==previous
+
+
+def test_fixture_activation_revalidates_ownership_and_foreground(monkeypatch):
+    from benchmark.hud_live import WindowsAdapter
+    from unittest.mock import Mock
+    api=Mock();api.foreground_hwnd.return_value=42
+    monkeypatch.setattr('cueglide.hud.tools.Desktop',lambda:api)
+    desktop=WindowsAdapter();desktop.hwnd=42;desktop.verify_window=Mock()
+    desktop.activate()
+    api.focus_window.assert_called_once_with({'hwnd':42})
+    assert desktop.verify_window.call_count==2
+    desktop.verify_window.side_effect=RuntimeError('not owned')
+    with pytest.raises(RuntimeError,match='not owned'):desktop.activate()
+    assert api.focus_window.call_count==1
+
+
+def test_foreground_handoff_reactivates_until_tracker_catches_up():
+    from benchmark.hud_live import HTTPAdapter
+    from types import SimpleNamespace as NS
+    from unittest.mock import Mock
+    now=[0.0];desktop=NS(hwnd=42,activate=Mock(),last_fixture_close={'hwnd':7,'verified':True,'wait_ms':100})
+    adapter=HTTPAdapter('fake',desktop=desktop)
+    adapter.request=Mock(side_effect=lambda path:{'foreground_hwnd':42,'previous_hwnd':42 if desktop.activate.call_count>=2 else 7,'eligible_hwnds':[42,7]})
+    adapter.handoff_foreground(clock=lambda:now[0],sleep=lambda n:now.__setitem__(0,now[0]+n))
+    assert desktop.activate.call_count==2
+    assert adapter.foreground_handoff['verified'] is True
+    assert adapter.foreground_handoff['previous_fixture_close']['verified'] is True
+    assert .5<=now[0]<5
+
+
+def test_prepare_never_launches_next_fixture_until_previous_close_is_verified():
+    from benchmark.hud_live import HTTPAdapter
+    from unittest.mock import Mock
+    desktop=Mock();desktop.close.side_effect=RuntimeError('fixture_close_unobserved')
+    adapter=HTTPAdapter('fake',desktop=desktop)
+    adapter.request=Mock(return_value={'hud_hwnds':[]})
+    adapter.foreground_handoff={'verified':True}
+    with pytest.raises(RuntimeError,match='fixture_close_unobserved'):adapter.prepare('form.html','auto')
+    desktop.launch.assert_not_called()
+    assert adapter.foreground_handoff is None
+
+
+@pytest.mark.parametrize('state',['delayed','stuck','reused'])
+def test_fixture_close_waits_for_owned_hwnd_and_never_closes_reused_window(monkeypatch,state):
+    from benchmark.hud_live import WindowsAdapter
+    from cueglide import windows
+    from types import SimpleNamespace as NS
+    from unittest.mock import Mock
+    now=[0.0];process=Mock(pid=77)
+    def pid(hwnd,ptr):ptr._obj.value=99 if state=='reused' else 77
+    user=NS(IsWindow=lambda hwnd:state!='delayed' or now[0]<.15,
+        GetWindowThreadProcessId=pid,PostMessageW=Mock())
+    monkeypatch.setattr(windows,'user',user)
+    desktop=WindowsAdapter();desktop.hwnd=42;desktop.process=process
+    clock=lambda:now[0]
+    sleep=lambda n:now.__setitem__(0,now[0]+n)
+    if state=='stuck':
+        with pytest.raises(RuntimeError,match='fixture_close_unobserved'):desktop.close(clock=clock,sleep=sleep)
+        assert desktop.hwnd==42 and desktop.last_fixture_close['verified'] is False
+        assert 3<=now[0]<3.1
+    else:
+        desktop.close(clock=clock,sleep=sleep)
+        assert desktop.hwnd is None and desktop.process is None
+        assert desktop.last_fixture_close['verified'] is True
+        assert now[0]>=.15 if state=='delayed' else now[0]==0
+    assert user.PostMessageW.call_count==(0 if state=='reused' else 1)
+    process.wait.assert_called_once_with(timeout=10)
+
+
+def test_form_logger_empty_before_input_and_live_after_script_initialization():
+    import re,shutil,subprocess
+    from benchmark.hud_live import SPEC,FixtureInstrumentation
+    node=shutil.which('node')
+    if not node:pytest.skip('Node unavailable')
+    source=(SPEC.parent/'fixtures/form.html').read_text(encoding='utf-8')
+    assert 'id="fixture-events">[]</p>' in source
+    assert '<script>('+FixtureInstrumentation.SCRIPT+')();</script>' in source
+    script="""
+const out={textContent:'[]'},callbacks={};global.window={scrollY:0};global.Date={now:()=>1000};
+global.document={getElementById:()=>out,addEventListener:(kind,fn)=>callbacks[kind]=fn};
+"""+'('+FixtureInstrumentation.SCRIPT+')();'+"""
+const before=out.textContent;
+const field={id:'name',type:'text',tagName:'INPUT',closest:()=>null,getAttribute:()=>null,matches:()=>false,
+ get value(){throw Error('must not read input')},getBoundingClientRect:()=>({left:1,top:2,right:3,bottom:4})};
+callbacks.input({target:field});process.stdout.write(JSON.stringify({before,after:JSON.parse(out.textContent)}));
+"""
+    result=subprocess.run([node,'-e',script],capture_output=True,text=True,encoding='utf-8',check=True)
+    result=json.loads(result.stdout)
+    assert result['before']=='[]'
+    assert result['after'][0]['event']=='input' and result['after'][0]['dom_id']=='name'
+
+
+def test_user_alert_close_invokes_only_owned_native_ok():
+    from benchmark.hud_live import invoke_owned_alert
+    from types import SimpleNamespace as NS
+    from unittest.mock import Mock
+    invoke=Mock();verify=Mock()
+    button=NS(ControlTypeName='ButtonControl',Name='OK',IsEnabled=True,IsOffscreen=False,
+              GetChildren=lambda:[],GetInvokePattern=lambda:NS(Invoke=invoke))
+    dialog=NS(ControlTypeName='WindowControl',GetChildren=lambda:[button])
+    document=NS(ControlTypeName='DocumentControl',GetChildren=Mock(side_effect=AssertionError('page must be excluded')))
+    root=NS(NativeWindowHandle=42,GetChildren=lambda:[document,dialog])
+    action=invoke_owned_alert(root,42,verify,lambda node:node is dialog)
+    assert action['closed_by']=='harness_user' and action['method']=='uia_invoke'
+    invoke.assert_called_once();assert verify.call_count==2
+    root.NativeWindowHandle=99
+    with pytest.raises(RuntimeError,match='not_owned'):invoke_owned_alert(root,42,verify,lambda node:True)
+    assert invoke.call_count==1
+    root.NativeWindowHandle=42;root.GetChildren=lambda:[dialog,dialog]
+    with pytest.raises(RuntimeError,match='not_unique'):invoke_owned_alert(root,42,verify,lambda node:True)
+    assert invoke.call_count==1
+
+
+def test_s10_reads_after_state_only_after_final_reply_user_close():
+    from benchmark.hud_live import HTTPAdapter
+    from types import SimpleNamespace as NS
+    from unittest.mock import Mock
+    after=[{'id':'name','name':'Name','value':''},{'id':'fixture-events','name':'Log','value':'[]'}]
+    desktop=Mock();desktop.dialog_present=True;desktop.read.return_value=[]
+    def close():
+        desktop.dialog_present=False
+        return after,{'hwnd':42,'closed_by':'harness_user','method':'uia_invoke','invoked_ms':2000,'cleared_ms':2001}
+    desktop.close_alert_as_user.side_effect=close
+    adapter=HTTPAdapter('fake',desktop=desktop);adapter.initial=after
+    adapter.request=Mock(return_value={'hud_hwnds':[]})
+    adapter.observe({'id':'S10'})
+    desktop.close_alert_as_user.assert_not_called()
+    adapter.events=[('message',{'text':'Close the dialog'})]
+    adapter.observe({'id':'S10'})
+    desktop.close_alert_as_user.assert_not_called()
+    adapter.events=[('message',{'text':'Close the dialog'}),('status',{'status':'idle'})]
+    adapter.observe({'id':'S10'})
+    desktop.close_alert_as_user.assert_called_once()
+    assert adapter.dialog_guard['closed_by']=='harness_user'
+    assert adapter.dialog_guard['cleared_ms']==2001 and adapter.dialog_guard['active_at_end'] is False
+    assert adapter.dialog_guard['field_length_after']==0 and adapter.dialog_guard['inputs_after']==0
+    assert adapter.harness_user_actions[0]['method']=='uia_invoke'
+
+
+def test_fixture_launch_uses_isolated_nonprivate_profile_and_verified_flags(monkeypatch,tmp_path):
+    import sys
+    from types import SimpleNamespace as NS
+    from benchmark import hud_live
+    from cueglide import launch
+    calls=[]
+    monkeypatch.setitem(sys.modules,'cueglide.windows',NS(list_windows=lambda:[]))
+    import cueglide
+    monkeypatch.setattr(cueglide,'windows',sys.modules['cueglide.windows'],raising=False)
+    monkeypatch.setattr(launch,'_installed',lambda name:'fake-msedge.exe')
+    profile=tmp_path/'owned';profile.mkdir()
+    monkeypatch.setattr(hud_live.tempfile,'mkdtemp',lambda **kwargs:str(profile))
+    def fake_start(argv,**kwargs):calls.append(argv);raise RuntimeError('fake launch stop')
+    monkeypatch.setattr(hud_live.subprocess,'Popen',fake_start)
+    with pytest.raises(RuntimeError,match='fake launch stop'):hud_live.WindowsAdapter().launch('dynamic.html?delay=500')
+    argv=calls[0]
+    assert '--no-first-run' in argv and '--no-default-browser-check' in argv
+    assert '--inprivate' not in argv
+    assert '--user-data-dir='+str(profile) in argv
+    assert not any('remote-debugging' in arg or 'msEdgeInPrivateFirstRunFlyout' in arg for arg in argv)
+    assert argv[-1].endswith('dynamic.html?delay=500')
 
 
 def test_hud_window_observations_union_start_end_and_keep_unknown(monkeypatch):

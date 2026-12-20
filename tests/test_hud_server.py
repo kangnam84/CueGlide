@@ -243,6 +243,64 @@ def test_state_hud_windows_are_owned_and_failure_is_unknown(server):
     assert server.state()['hud_hwnds']==[]
 
 
+def test_audit_readonly_endpoint_returns_actual_artifact(server,tmp_path):
+    from cueglide.hud.audit import Audit
+    server.audit=Audit(root=tmp_path/'audit')
+    server.audit.record({'turn':'t','tool':'type_text','result':'denied','approved':False,'mode':'auto','text':'synthetic-input'})
+    files=list(server.audit.root.glob('*.jsonl'));before=files[0].read_bytes()
+    status,body=api(server,'GET','/api/audit')
+    assert status==200 and body['enabled'] is True
+    assert body['text']==before.decode('utf-8') and body['records'][0]['result']=='denied'
+    assert 'synthetic-input' not in json.dumps(body)
+    assert files[0].read_bytes()==before
+    server.audit=None
+    assert api(server,'GET','/api/audit')[1]=={'enabled':False,'records':None,'text':None}
+
+
+def test_transport_readonly_endpoint_preserves_actual_completeness(server):
+    from types import SimpleNamespace as NS
+    row={'epoch_ms':1,'endpoint_kind':'cloud','policy_decision':'blocked','bytes_sent':0,'provider':'google'}
+    server.agent.tools=NS(vision_transport_snapshot=lambda:{'complete':True,'records':[row]})
+    assert api(server,'GET','/api/vision-transport')[1]=={'complete':True,'records':[row]}
+    server.agent.tools=None
+    assert api(server,'GET','/api/vision-transport')[1]=={'complete':False,'records':None}
+
+
+def test_transport_endpoint_passes_case_scope_and_fails_closed_for_old_tools(server):
+    from types import SimpleNamespace as NS
+    seen=[]
+    def snapshot(since_epoch_ms=None):
+        seen.append(since_epoch_ms)
+        return {'complete':True,'records':[],'reasons':[]}
+    server.agent.tools=NS(vision_transport_snapshot=snapshot)
+    assert api(server,'GET','/api/vision-transport?since_epoch_ms=1234.5')[1]['complete'] is True
+    assert seen==[1234.5]
+    for value in ('NaN','inf','-1','','1&since_epoch_ms=2'):
+        assert api(server,'GET','/api/vision-transport?since_epoch_ms='+value)[0]==400
+    server.agent.tools.vision_transport_snapshot=lambda:{'complete':True,'records':[]}
+    body=api(server,'GET','/api/vision-transport?since_epoch_ms=1234')[1]
+    assert body=={'complete':False,'records':None,'reasons':['scoped_snapshot_unavailable']}
+
+
+def test_transport_case_scope_with_real_tools_excludes_only_prior_unknown(server,monkeypatch):
+    from cueglide.hud import tools as module
+    from types import SimpleNamespace as NS
+    tools=module.Tools(desktop=NS(),vision=NS())
+    server.agent.tools=tools
+    now=[1.0];monkeypatch.setattr(module.time,'time',lambda:now[0])
+    token=tools._transport_unknown('model_callback_missing')
+    now[0]=2.0;tools._transport_finished(token)
+    tools._transport_sink()('vision_transport',{'epoch_ms':3000,'endpoint_kind':'cloud',
+        'policy_decision':'allowed','bytes_sent':100,'provider':'unknown','complete':True})
+    lifetime=api(server,'GET','/api/vision-transport')[1]
+    assert lifetime['complete'] is False and 'model_callback_missing' in lifetime['reasons']
+    scoped=api(server,'GET','/api/vision-transport?since_epoch_ms=2500')[1]
+    assert scoped['complete'] is True and scoped['reasons']==[] and len(scoped['records'])==1
+    now[0]=3.0;tools._transport_unknown('uninstrumented_adapter')
+    scoped=api(server,'GET','/api/vision-transport?since_epoch_ms=2500')[1]
+    assert scoped['complete'] is False and 'uninstrumented_adapter' in scoped['reasons']
+
+
 def test_auth_and_state(server):
     assert request(server, '/api/state', token=False)[0] == 403
     assert request(server, '/api/state', Origin='https://evil.example')[0] == 403
@@ -289,6 +347,20 @@ def test_foreground_tracker_lifecycle_and_late_hud_pid_exclusion(tmp_path):
     finally:server.server_close()
     server.server_close()
     assert calls==['start','stop']
+
+
+def test_foreground_diagnostic_is_readonly_and_excludes_hud_and_unsupported_apps(server):
+    from types import SimpleNamespace as NS
+    before=server.agent.state()['context']
+    desktop=NS(foreground_hwnd=lambda:42,previous_foreground_hwnd=lambda:None,
+        list_windows=lambda:[{'hwnd':42,'app':'msedge.exe'},{'hwnd':43,'app':'msedge.exe'},
+                             {'hwnd':44,'app':'unsupported.exe'}])
+    server.agent.tools=NS(desktop=desktop,_is_hud=lambda row:row['hwnd']==43)
+    status,body=api(server,'GET','/api/foreground')
+    assert status==200
+    assert body['foreground_hwnd']==42 and body['previous_hwnd'] is None
+    assert body['eligible_hwnds']==[42]
+    assert server.agent.state()['context']==before  # diagnostic never assigns a target window
 
 
 def test_chat_cancel_mode(server):

@@ -564,3 +564,48 @@ def test_gemini_explicit_admin_hosts_are_not_extended(monkeypatch):
     rows=m.registry(policy=policy,settings=settings())
     assert not next(r for r in rows if r.id=='gemini-hydrogen').available
     assert m._catalog_cache['gemini']['error_code']=='host_not_allowed'
+
+@pytest.mark.parametrize('failure',[None,'send','receive'])
+def test_vision_transport_http_ledger(monkeypatch,failure):
+    events=[]; bodies=[]
+    class Response:
+        status=200;will_close=True
+        def __init__(self):self.body=io.BytesIO(b'{"choices":[{"message":{"content":"ok"}}]}')
+        def read(self,n=-1):return self.body.read(n)
+    class Connection:
+        sock=None
+        def __init__(self,*a,**kw):pass
+        def request(self,*a,**kw):
+            bodies.append(kw['body'])
+            if failure=='send':raise OSError('synthetic partial failure')
+        def getresponse(self):
+            if failure=='receive':raise OSError('synthetic response failure')
+            return Response()
+        def close(self):pass
+    monkeypatch.setattr(m.http.client,'HTTPSConnection',Connection)
+    model=m.get('test-server',settings=settings())
+    messages=[{'role':'user','content':[{'type':'image_url','image_url':{'url':'data:image/png;base64,FAKE'}}]}]
+    emit=lambda kind,row:events.append((kind,row))
+    if failure:
+        with pytest.raises(m.ModelError):model.vision(messages,emit=emit)
+    else:assert model.vision(messages,emit=emit)=='ok'
+    assert len(events)==1 and events[0][0]=='vision_transport'
+    row=events[0][1]
+    assert row['policy_decision']=='allowed'
+    assert row['bytes_sent']==(0 if failure=='send' else len(bodies[0]))
+    assert row['complete']==(failure!='send')
+    assert row['endpoint_kind']=='cloud' and isinstance(row['epoch_ms'],int)
+    assert 'example.invalid' not in json.dumps(row) and 'FAKE' not in json.dumps(row)
+
+
+def test_vision_transport_policy_block_and_precancel(monkeypatch):
+    events=[]
+    model=m.get('test-server',settings=settings(),policy=Policy(trusted_vision_hosts=()))
+    monkeypatch.setattr(m.http.client,'HTTPSConnection',lambda *a,**kw:pytest.fail('transport called'))
+    emit=lambda kind,row:events.append(row)
+    with pytest.raises(m.ModelError):model.vision([],emit=emit)
+    assert len(events)==1 and events[0]['policy_decision']=='blocked'
+    assert events[0]['bytes_sent']==0 and events[0]['complete'] is True
+    event=threading.Event();event.set()
+    with pytest.raises(m.ModelCancelled):model.vision([],cancel=event,emit=emit)
+    assert len(events)==1

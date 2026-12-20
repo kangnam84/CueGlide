@@ -346,3 +346,27 @@ def test_ambiguous_target_message():
     for lang, values in MESSAGES.items():
         assert values['server.error.ambiguous'].strip(), lang
         assert not re.findall(r'\{\w+\}', values['server.error.ambiguous']), lang
+
+
+def test_implausible_vision_box_message():
+    for lang, values in MESSAGES.items():
+        assert values['server.error.vision_box_implausible'].strip(), lang
+        assert not re.findall(r'\{\w+\}', values['server.error.vision_box_implausible']), lang
+
+
+def test_vision_label_messages():
+    for lang, values in MESSAGES.items():
+        for key in ('server.error.vision_label_mismatch', 'server.error.vision_label_absent'):
+            assert values[key].strip(), (lang, key)
+            assert not re.findall(r'\{\w+\}', values[key]), (lang, key)
+
+
+def test_action_outcome_placeholders():
+    expected = {
+        'server.agent.action_denied': {'{target}', '{action}'},
+        'server.agent.action_failed': {'{target}', '{action}', '{reason}'},
+    }
+    for lang, values in MESSAGES.items():
+        for key, placeholders in expected.items():
+            assert values[key].strip(), (lang, key)
+            assert set(re.findall(r'\{\w+\}', values[key])) == placeholders, (lang, key)
