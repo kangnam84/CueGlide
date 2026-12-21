@@ -2049,3 +2049,53 @@ def test_prohibitions_survive_automatic_handoff_but_not_user_switch():
     assert agent._prohibitions==['저장'] and '"user_prohibitions": ["저장"]' in agent.handoff
     agent.load_session({'id':'user-picked','history':[]})
     assert agent._prohibitions==[]
+
+
+# --- BLUE round 5: voice-sourced prohibition lifts need approval -----------------
+
+def _voice_lift_agent(decision):
+    def script(): return Script({'tool_calls':[call('find',query='저장'),call('click',target_id='save')]},{'content':'완료'},{'content':'완료'})
+    agent,_,_,_,calls,events=_two_window_agent(Script({'content':'알겠습니다'}))
+    agent.chat('저장 버튼은 절대 누르지 마')
+    seen=[]
+    def emit(kind,data):
+        events.append((kind,data))
+        if kind=='approval':
+            seen.append(data)
+            agent.approve(data['id'],decision(data))
+    agent.emit=emit; agent.model=script()
+    return agent,calls,seen,script
+
+
+def test_voice_lift_requires_explicit_approval_even_in_auto_mode():
+    agent,calls,seen,_=_voice_lift_agent(lambda data:True)
+    assert agent.mode=='auto'
+    agent.chat('이제 저장 눌러도 돼',source='voice')
+    lift=[d for d in seen if d.get('name')=='lift_prohibition']
+    assert len(lift)==1 and lift[0]['key']=='server.approval.voice_lift' and lift[0]['vars']=={'names':'저장'}
+    assert lift[0]['risk']=='high' and lift[0]['tier']=='sensitive' and '음성으로 금지 해제: 저장' in lift[0]['label']
+    assert agent._prohibitions==[] and ('click','save') in calls
+
+
+def test_voice_lift_denied_keeps_prohibition_and_does_not_act():
+    agent,calls,seen,script=_voice_lift_agent(lambda data:data.get('name')!='lift_prohibition')
+    model=script(); agent.model=model
+    reply=agent.chat('이제 저장 눌러도 돼',source='voice')
+    assert agent._prohibitions==['저장'] and not [c for c in calls if c[0]=='click'] and not model.messages
+    assert '해제하지 않았습니다' in reply
+    agent.model=script(); agent.chat('저장 버튼 눌러')
+    assert ('click','save') not in calls  # still forbidden on the next turn
+
+
+def test_text_lift_needs_no_voice_approval():
+    agent,calls,seen,_=_voice_lift_agent(lambda data:True)
+    agent.chat('이제 저장 눌러도 돼')
+    assert not [d for d in seen if d.get('name')=='lift_prohibition']
+    assert agent._prohibitions==[] and ('click','save') in calls
+
+
+def test_voice_without_lift_and_new_prohibition_by_voice_need_no_approval():
+    agent,calls,seen,script=_voice_lift_agent(lambda data:True)
+    agent.chat('이름 칸 눌러',source='voice')
+    agent.model=script(); agent.chat('취소 버튼 누르지 마',source='voice')
+    assert not [d for d in seen if d.get('name')=='lift_prohibition'] and agent._prohibitions==['저장','취소']

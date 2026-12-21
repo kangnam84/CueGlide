@@ -785,6 +785,22 @@ class Agent:
                     self.emit('rules',{'ok':True,'allowed':getattr(self.approval_rules,'allowed',True),'rules':self.approval_rules.list(),'suggestions':{'allowed':self.approval_stats.allowed,'suggestions':self.approval_stats.suggestions()} if self.approval_stats is not None else {'allowed':False,'suggestions':[]}})
                 except (ValueError,PermissionError,OSError): pass
         self.emit('approval_end',{'id':p['id'],'allowed':allowed}); return allowed
+    def _confirm_voice_lift(self,names):
+        """Ask the user, never auto-approved, before a voice request lifts a prohibition."""
+        shown=', '.join(self._clean(name,80) for name in names)
+        p={'id':uuid.uuid4().hex,'deadline':self.clock()+60,'answer':None,'event':threading.Event(),
+           'label':msg('server.approval.voice_lift',self.lang,names=shown),'detail':msg('server.approval.voice_lift_detail',self.lang),
+           'risk':'high','tier':'sensitive','scope':'once','reason':{'key':'server.approval.voice_lift_detail','params':{}}}
+        with self._lock: self._pending=p
+        self._status('waiting')
+        self.emit('approval',{'id':p['id'],'name':'lift_prohibition','tool_call_id':None,'label':p['label'],'key':'server.approval.voice_lift','vars':{'names':shown},
+                              'detail':p['detail'],'risk':'high','tier':'sensitive','reason':p['reason'],'remember_summary':None,'approved_count':None,'input_source':'voice'})
+        while not self._cancel.is_set() and self.clock()<p['deadline'] and not p['event'].wait(.05): pass
+        allowed=p['answer'] is True and not self._cancel.is_set() and self.clock()<p['deadline']
+        with self._lock: self._pending=None
+        self.emit('approval_end',{'id':p['id'],'allowed':allowed})
+        self._status('thinking')
+        return allowed
     def _model_call(self,messages):
         if self._cancel.is_set(): return None
         self.model_iterations+=1
@@ -840,7 +856,7 @@ class Agent:
                       rf'{escaped}(?:を)?(?:開いて|起動して)',rf'(?:打开|启动){escaped}')
             if any(re.fullmatch(pattern,text) for pattern in patterns): return 'open_app',{'name':app}
         return None
-    def chat(self,text,lang=None,depth=None):
+    def chat(self,text,lang=None,depth=None,source='text'):
         if not self._busy.acquire(False): raise RuntimeError(msg('server.agent.busy',self.lang))
         self._transition_execution('pending'); self._transition_execution('starting')
         self.depth=depth if depth in ('fast','balanced','deep') else 'balanced'
@@ -933,11 +949,17 @@ class Agent:
             if self.execution_state=='starting': self._transition_execution('active')
             # Prohibitions persist for the conversation until reset or an explicit lift.
             with self._state_lock:
-                kept=list(getattr(self,'_prohibitions',[]))
-                lifted=self._lifted_queries(text)
-                if lifted:
-                    allowed={self._control_key(name) for name in lifted}
-                    kept=[q for q in kept if self._control_key(q) not in allowed]
+                current=list(getattr(self,'_prohibitions',[]))
+                allowed={self._control_key(name) for name in self._lifted_queries(text)}
+                lifting=[q for q in current if self._control_key(q) in allowed]
+            if lifting and source=='voice':
+                # Voice can transcribe page or room audio: a lift needs an explicit, non-auto approval.
+                if not self._confirm_voice_lift(lifting):
+                    self.emit('claim_guard',{'turn':turn,'reason':'voice_lift_unconfirmed','retry':False})
+                    answer=msg('server.agent.voice_lift_denied',self.lang,names=', '.join(self._clean(n,80) for n in lifting))
+                    return answer
+            with self._state_lock:
+                kept=[q for q in getattr(self,'_prohibitions',[]) if q not in lifting]
                 for query in self._prohibited_queries(text):
                     if query not in kept: kept.append(query)
                 self._prohibitions=kept

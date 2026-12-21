@@ -1791,3 +1791,38 @@ def test_monitor_uses_owned_window_without_uia():
     server=SimpleNamespace(stopping=Stop(),url='http://127.0.0.1:1',window_manager=manager,window_pids={42},shutdown=lambda:stopped.append(True))
     monitor(server,finder=lambda url:pytest.fail('UIA lookup'),is_alive=lambda hwnd:False,clock=lambda:now[0])
     assert found==[{42}] and stopped==[True]
+
+
+def test_chat_source_is_validated_and_passed_to_agent(server):
+    received = []
+    done = threading.Event()
+    def chat(text, lang='ko', depth='balanced', source='text'):
+        received.append((text, source))
+        done.set()
+    server.agent.chat = chat
+    for bad in ('audio', '', None, 1, ['voice']):
+        assert request(server, '/api/chat', {'text': 'hello', 'source': bad})[0] == 400, bad
+    assert request(server, '/api/chat', {'text': 'hello', 'source': 'voice'})[0] == 200
+    assert done.wait(1)
+    done.clear()
+    assert request(server, '/api/chat', {'text': 'again'})[0] in (200, 409)
+    assert received[0] == ('hello', 'voice')
+    if done.wait(1):
+        assert received[1] == ('again', 'text')
+
+
+def test_chat_source_omitted_for_legacy_agent_signature(server):
+    received = []
+    done = threading.Event()
+    def chat(text, lang='ko'):
+        received.append((text, lang))
+        done.set()
+    server.agent.chat = chat
+    assert request(server, '/api/chat', {'text': 'hello', 'source': 'voice'})[0] == 200
+    assert done.wait(1) and received == [('hello', 'ko')]
+
+
+def test_hud_sends_voice_source_only_for_dictation():
+    from pathlib import Path
+    source = (Path(__file__).resolve().parents[1] / 'cueglide/hud/static/hud.js').read_text(encoding='utf-8')
+    assert "source:source==='voice'?'voice':'text'" in source and "send('voice')" in source

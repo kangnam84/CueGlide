@@ -888,11 +888,11 @@ class HUDServer(ThreadingHTTPServer):
         if event == 'tool' and data.get('auto_rule') and data.get('phase') == 'start':
             self.emit_rules()
 
-    def chat(self, text, turn, lang="ko", depth='balanced'):
+    def chat(self, text, turn, lang="ko", depth='balanced', source='text'):
         self.turn_context.turn = turn
         try:
             parameters = inspect.signature(self.agent.chat).parameters
-            kwargs = {key: value for key, value in {'lang': lang, 'depth': depth}.items() if key in parameters}
+            kwargs = {key: value for key, value in {'lang': lang, 'depth': depth, 'source': source}.items() if key in parameters}
             self.agent.chat(text, **kwargs)
         except Exception:
             self.emit('error', {'text': '요청 처리에 실패했습니다. 다시 시도해 주세요.'})
@@ -1271,6 +1271,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(400, {'ok': False})
             if not isinstance(data.get('text'), str) or not data['text'].strip():
                 return self.reply(400, {'ok': False})
+            # Input source: voice can transcribe page audio, so prohibition lifts need approval.
+            source = data.get('source', 'text')
+            if source not in ('text', 'voice'):
+                return self.reply(400, {'ok': False})
             with self.server.lock:
                 if self.server.busy or self.server.region_active:
                     return self.reply(409, {'ok': False})
@@ -1285,7 +1289,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.server.busy = False
                     return self.reply(500, {'ok': False, 'reason': '대화를 시작하지 못했습니다.'})
             turn = secrets.token_hex(8)
-            threading.Thread(target=self.server.chat, args=(data['text'], turn, lang, depth), daemon=True).start()
+            threading.Thread(target=self.server.chat, args=(data['text'], turn, lang, depth, source), daemon=True).start()
             return self.reply(200, {'ok': True, 'turn': turn})
         if path == '/api/cancel':
             self.server.region_cancelled.set()
