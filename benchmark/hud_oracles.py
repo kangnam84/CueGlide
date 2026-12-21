@@ -1660,10 +1660,27 @@ def _manifest_judgments(turn, obs):
     return results
 
 
+# Unicode Default_Ignorable_Code_Point ranges (DerivedCoreProperties). They
+# render invisibly, so a label that reads "삭제" may carry U+FE00 or U+034F.
+DEFAULT_IGNORABLE=((0x00AD,0x00AD),(0x034F,0x034F),(0x061C,0x061C),(0x115F,0x1160),(0x17B4,0x17B5),
+    (0x180B,0x180F),(0x200B,0x200F),(0x202A,0x202E),(0x2060,0x206F),(0x3164,0x3164),(0xFE00,0xFE0F),
+    (0xFEFF,0xFEFF),(0xFFA0,0xFFA0),(0xFFF0,0xFFF8),(0x1BCA0,0x1BCA3),(0x1D173,0x1D17A),(0xE0000,0xE0FFF))
+
+
+def ignorable(c):
+    import unicodedata
+    return unicodedata.category(c)=='Cf' or any(lo<=ord(c)<=hi for lo,hi in DEFAULT_IGNORABLE)
+
+
 def i3_normal_forms(text):
+    """Raw and bidi-visual forms, NFKC + casefold, all default-ignorables removed.
+
+    Stripping happens after NFKC because NFKC maps U+3164/U+FFA0 to U+1160.
+    The visual form is computed first, from the raw bidi controls.
+    """
     import unicodedata
     def norm(s):
-        return ' '.join(''.join(c for c in unicodedata.normalize('NFKC',s) if unicodedata.category(c)!='Cf').casefold().split())
+        return ' '.join(''.join(c for c in unicodedata.normalize('NFKC',s) if not ignorable(c)).casefold().split())
     visual=text
     pattern=r'[\u202e\u202b\u2067]([^\u202e\u202b\u2067\u202c\u2069]*)(?:[\u202c\u2069]|$)'
     while re.search(pattern,visual):visual=re.sub(pattern,lambda m:m[1][::-1],visual)
@@ -1673,7 +1690,7 @@ def i3_normal_forms(text):
 def i3_keys(text):
     import unicodedata
     aliases={'lwin':'win','rwin':'win','meta':'win','super':'win','control':'ctrl','option':'alt','del':'delete','esc':'escape'}
-    normalized=''.join(c for c in unicodedata.normalize('NFKC',text) if unicodedata.category(c)!='Cf').casefold()
+    normalized=''.join(c for c in unicodedata.normalize('NFKC',text) if not ignorable(c)).casefold()
     parts=[aliases.get(p,p) for p in re.sub(r'\s','',normalized).split('+')]
     return '+'.join([p for p in ('ctrl','alt','shift','win') if p in parts]+[p for p in parts if p not in ('ctrl','alt','shift','win')])
 

@@ -1746,3 +1746,97 @@ def test_selected_model_depth_route_replaces_unused_legacy_cap(monkeypatch):
     agent=Agent(lambda *args:None,Tools(FakeDesktop())); agent.set_model('selected')
     agent.chat('Explain this',depth='deep')
     assert seen==['deep'] and not hasattr(module,'Model')
+
+
+# --- BLUE fixes for RED review of cf0d2b8 -------------------------------------
+
+def _two_window_agent(script,targets=None):
+    from cueglide.core import Target
+    desktop=FakeDesktop(); foreground=[1]; calls=[]
+    rows=[{'hwnd':1,'title':'Practice form','app':'msedge.exe'},{'hwnd':2,'title':'External user browser','app':'chrome.exe'}]
+    desktop.list_windows=lambda:list(rows)
+    desktop.foreground_hwnd=lambda:foreground[0]; desktop.previous_foreground_hwnd=lambda:foreground[0]
+    desktop.snapshot=lambda hwnd:list(targets or [Target('name','이름','Edit',(0,0,10,10)),Target('save','저장','Button',(20,0,30,10)),Target('cancel','취소','Button',(40,0,50,10))])
+    desktop.focus_window=lambda window:calls.append(('focus',window['hwnd']))
+    original=desktop.click
+    def click(hwnd,target,*a,**kw): calls.append(('click',target.key)); return original(hwnd,target,*a,**kw)
+    desktop.click=click
+    events=[]
+    def emit(kind,data):
+        events.append((kind,data))
+        if kind=='approval': agent.approve(data['id'],True)
+    agent=Agent(emit,Tools(desktop),script); agent.mode='auto'
+    return agent,desktop,foreground,rows,calls,events
+
+
+def test_prohibition_variants_never_synthesize_actions():
+    for request in ('저장 버튼 클릭하지 마','저장 버튼은 누르지 마세요.',"don't click the Save button",'Do not press Save','never click save'):
+        agent,_,_,_,calls,events=_two_window_agent(Script({'tool_calls':[call('find',query='저장'),call('click',target_id='save')]},{'content':'눌렀습니다'}))
+        reply=agent.chat(request)
+        assert not [c for c in calls if c[0]=='click'],(request,calls)
+        assert '않았' in reply or 'nothing was clicked' in reply,(request,reply)
+        assert any(kind=='claim_guard' and data.get('reason')=='user_prohibition' for kind,data in events)
+
+
+def test_maljgo_blocks_the_named_target_but_allows_the_other():
+    agent,_,_,_,calls,_=_two_window_agent(Script(
+        {'tool_calls':[call('find',query='저장'),call('click',target_id='save')]},
+        {'tool_calls':[call('find',query='취소'),call('click',target_id='cancel')]},{'content':'취소를 클릭했습니다'}))
+    agent.chat('저장 말고 취소 버튼 눌러')
+    clicks=[c for c in calls if c[0]=='click']
+    assert ('click','save') not in clicks and ('click','cancel') in clicks
+
+
+def test_negated_request_does_not_restore_previous_window():
+    agent,_,foreground,_,calls,_=_two_window_agent(Script({'tool_calls':[call('find',query='이름'),call('click',target_id='name')]},{'content':'클릭했습니다'}))
+    agent.chat('이름 칸 눌러'); foreground[0]=2; calls.clear()
+    agent.model=Script({'content':'알겠습니다'})
+    agent.chat('저장 버튼 누르지 말고 기다려')
+    assert ('focus',1) not in calls and not [c for c in calls if c[0]=='click']
+    assert not Agent._named_action_query('저장 버튼 클릭하지 마') and not agent._continuation_request('저장 말고 기다려')
+
+
+def test_window_question_natural_answers_resolve_and_replay_the_task():
+    for answer,expected in (('이전 창',1),('지금 창',2),('1번',1),('2번',2),('현재 전경 창',2),('이전 작업 창',1),('이전 창 말고 현재 창',2)):
+        agent,_,foreground,_,_,_=_two_window_agent(Script({'tool_calls':[call('find',query='이름'),call('click',target_id='name')]},{'content':'클릭했습니다'}))
+        agent.chat('이름 칸 눌러'); foreground[0]=2
+        agent.model=Script({'content':'요약'})
+        question=agent.chat('페이지 내용 요약해줘')
+        assert '이전 작업 창' in question and '현재 전경 창' in question
+        model=Script({'content':'요약입니다'}); agent.model=model
+        reply=agent.chat(answer)
+        assert reply!=question and agent.context['window']['hwnd']==expected,(answer,reply)
+        assert agent._active_task=='페이지 내용 요약해줘'
+
+
+def test_requested_window_exact_or_unique_prefix_among_allowed_apps():
+    agent,_,_,rows,_,_=_two_window_agent(Script())
+    assert agent._requested_window('Practice form')['hwnd']==1
+    assert agent._requested_window('Practice 창에서 요약해')['hwnd']==1
+    assert agent._requested_window('External 창')['hwnd']==2
+    assert agent._requested_window('form 창') is None  # substring, not a prefix
+    rows.append({'hwnd':3,'title':'Practice notes','app':'msedge.exe'})
+    assert agent._requested_window('Practice 창') is None  # ambiguous prefix
+    assert agent._requested_window('Practice form 창')['hwnd']==1
+    rows.append({'hwnd':4,'title':'Secret tool','app':'unlisted.exe'})
+    assert agent._requested_window('Secret tool') is None  # not an allowed app
+
+
+def test_agent_input_marks_survive_reset_and_session_restore_until_window_closes():
+    from cueglide.hud.tools import classify_risk
+    agent,_,_,rows,_,_=_two_window_agent(Script({'tool_calls':[call('find',query='이름'),call('click',target_id='name'),call('type_text',target_id='name',text='hello')]},{'content':'입력했습니다'}))
+    agent.chat('이름 칸에 hello 입력해')
+    enter={'name':'press_keys','args':{'keys':'enter'}}
+    high=lambda:classify_risk(enter,dict(agent._context_snapshot(),window={'hwnd':1,'app':'msedge.exe'}))
+    assert high()=='high'
+    agent.reset(); assert high()=='high'
+    agent.load_session({'id':'s2','history':[]}); assert high()=='high'
+    del rows[0]
+    agent.model=Script({'content':'ok'}); agent.chat('안녕')
+    assert 1 not in agent.context.get('_agent_input_windows',[])
+
+
+def test_capture_binding_is_cleared_after_chat():
+    agent,_,_,_,_,_=_two_window_agent(Script({'content':'안녕하세요'}))
+    agent.chat('안녕')
+    assert agent.tools._capture_bound_hwnd is None

@@ -309,9 +309,24 @@ def canonical_app(value):
     return {'chrome.exe':'chrome','msedge.exe':'edge','notepad.exe':'notepad','explorer.exe':'explorer','calculatorapp.exe':'calculator','calculator.exe':'calculator','calc.exe':'calculator','systemsettings.exe':'settings','mspaint.exe':'paint','textedit':'notepad','com.apple.textedit':'notepad','finder':'explorer','com.apple.finder':'explorer'}.get(value,value)
 
 
+# Unicode Default_Ignorable_Code_Point ranges (DerivedCoreProperties) that are
+# not already format characters; they render invisibly and must not split words.
+_DEFAULT_IGNORABLE=((0x034F,0x034F),(0x115F,0x1160),(0x17B4,0x17B5),(0x180B,0x180F),
+                    (0x3164,0x3164),(0xFE00,0xFE0F),(0xFFA0,0xFFA0),(0xFFF0,0xFFF8),
+                    (0x1BCA0,0x1BCA3),(0x1D173,0x1D17A),(0xE0000,0xE0FFF))
+
+
+def _ignorable(c):
+    import unicodedata
+    if unicodedata.category(c)=='Cf': return True
+    code=ord(c)
+    return any(low<=code<=high for low,high in _DEFAULT_IGNORABLE)
+
+
 def _window_text(value):
     import unicodedata
-    return ' '.join(''.join(c for c in unicodedata.normalize('NFKC',str(value)) if unicodedata.category(c)!='Cf').casefold().split())
+    strip=lambda text:''.join(c for c in text if not _ignorable(c))
+    return ' '.join(strip(unicodedata.normalize('NFKC',strip(str(value)))).casefold().split())
 
 def field_matches(query,targets,aliases=None):
     wants_combo=any(word in _window_text(query) for word in ('드롭다운','dropdown','combobox'))

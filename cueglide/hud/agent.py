@@ -33,25 +33,85 @@ class Agent:
         self._window_observation=diagnostic
         if emit: self.emit('window_binding',diagnostic)
         return row
+    # Prohibitions ("저장 버튼 클릭하지 마", "…말고", "don't click") never authorize
+    # synthetic follow-through, window restore or deterministic recovery actions.
+    _NEGATION=re.compile(r'[가-힣]지\s*(?:마|말|않)|말고|안\s*(?:돼|된다|됩니다)|금지|\b(?:don.?t|do\s+not|never|avoid|without)\b|ないで|な(?:いで)?ください|不要|别|禁止',re.I)
+    _POSITIVE_ACTION=re.compile(r'눌러|누르고|누른\s*(?:후|뒤|다음)|클릭해|클릭하고|클릭한\s*(?:후|뒤|다음)|입력해|입력하고|써\s*줘|써\s*주세요|쓰고|넣어|넣고|선택해|선택하고|골라|열어|열고|이동해|가\s*줘|저장해|제출해|지워|삭제해|\b(?:and|then|but|instead)\b',re.I)
+    @staticmethod
+    def _negated(text):
+        return bool(Agent._NEGATION.search(str(text or '')))
+    @staticmethod
+    def _prohibition_only(text):
+        """True when the whole request only forbids actions and asks for nothing else."""
+        text=str(text or '').strip()
+        if not Agent._negated(text) or Agent._POSITIVE_ACTION.search(text): return False
+        korean=re.search(r'[가-힣]지\s*(?:마(?:세요|라|요)?|말아(?:\s*(?:줘|주세요|요))?|말(?:\s*것)?|않아도\s*(?:돼|됩니다|된다))\s*[.!~。]*\s*$|금지\s*[.!]*\s*$',text)
+        english=re.fullmatch(r'\s*(?:please\s+)?(?:don.?t|do\s+not|never)\s+[^,;]+?[.!]*\s*',text,re.I)
+        return bool(korean or english)
+    @staticmethod
+    def _prohibited_queries(text):
+        """Control names the user explicitly said not to touch."""
+        found=[]
+        patterns=(r'[\"\'“「]?([가-힣A-Za-z0-9_-]+?)[\"\'”」]?\s*(?:버튼|입력칸|입력란|필드|칸|button|field)?\s*(?:은|는|을|를|도)?\s*(?:누르|클릭하|입력하|선택하|쓰|넣|건드리|만지)지\s*(?:마|말|않)',
+                  r'[\"\'“「]?([가-힣A-Za-z0-9_-]+?)[\"\'”」]?\s*(?:버튼|입력칸|입력란|필드|칸|button|field)?\s*(?:은|는|을|를)?\s*말고',
+                  r'\b(?:don.?t|do\s+not|never|avoid)\s+(?:click(?:ing)?|press(?:ing)?|select(?:ing)?|touch(?:ing)?|typ(?:e|ing)\s+(?:in(?:to)?|on))\s+(?:on\s+)?(?:the\s+)?[\"\']?([A-Za-z0-9_-]+)')
+        for pattern in patterns:
+            for match in re.finditer(pattern,str(text or ''),re.I):
+                value=match.group(1)
+                if value and value.casefold() not in Agent._DEICTIC_CONTROLS and not value.endswith('지') and value not in found: found.append(value)
+        return found
     def _continuation_request(self,text):
+        if self._negated(text): return False
         return bool(re.search(r'거기|여기|그거|그\s*(?:아래|위|옆|창|페이지)|방금|아까|칸에도|계속|\b(?:there|it|continue)\b',text,re.I) or self._named_action_query(text) or self._named_type_request(text) or self._bare_type_text(text) or self._named_select_request(text))
-    def _requested_window(self,text):
+    def _allowed_apps(self):
+        from .tools import app_names
+        return {canonical_app(value) for value in self.policy.allowed_apps} if self.policy else app_names(getattr(self.tools.desktop,'system',None))
+    _PREVIOUS_CHOICE=re.compile(r'(?:이전|아까|원래|처음|예전|기존|앞)\s*(?:의\s*)?(?:작업\s*)?(?:창|윈도우)|(?:previous|earlier|original|old|first)\s+(?:working\s+)?window',re.I)
+    _FOREGROUND_CHOICE=re.compile(r'(?:현재|지금|전경|새|이|최근)\s*(?:의\s*)?(?:전경\s*)?(?:창|윈도우)|(?:current|foreground|new|this|second)\s+(?:foreground\s+)?window',re.I)
+    @staticmethod
+    def _window_choice(text,choices):
+        """Map an answer to the agent's own window question onto the offered window."""
+        if not isinstance(choices,dict): return None
+        text=str(text or '').strip()
+        text=re.split(r'말고|(?<![a-z])not\s+(?:the\s+)?\w+\s+window\b,?|\binstead\s+of\s+(?:the\s+)?\w+\s+window\b,?',text,flags=re.I)[-1].strip() or text
+        previous=bool(Agent._PREVIOUS_CHOICE.search(text)); foreground=bool(Agent._FOREGROUND_CHOICE.search(text))
+        short=len(text)<=24
+        if short and re.fullmatch(r'\s*(?:1\s*번(?:\s*창|째)?|첫\s*번째(?:\s*창)?|첫번째(?:\s*창)?|이전(?:\s*것|\s*거)?|아까\s*(?:것|거)|previous|first|1)\s*(?:이요|요|으로|로|에서)?\s*(?:해\s*줘|해\s*주세요|진행해\s*줘|진행해\s*주세요)?\s*[.!]?\s*',text,re.I): previous=True
+        if short and re.fullmatch(r'\s*(?:2\s*번(?:\s*창|째)?|두\s*번째(?:\s*창)?|두번째(?:\s*창)?|현재(?:\s*것|\s*거)?|지금(?:\s*것|\s*거)?|current|foreground|second|2)\s*(?:이요|요|으로|로|에서)?\s*(?:해\s*줘|해\s*주세요|진행해\s*줘|진행해\s*주세요)?\s*[.!]?\s*',text,re.I): foreground=True
+        if previous==foreground: return None
+        return choices.get('previous' if previous else 'foreground')
+    def _requested_window(self,text,rows=None):
         from .tools import _window_text
         query=_window_text(text)
-        try: rows=self.tools._windows()
-        except Exception: return None
+        if rows is None:
+            try: rows=self.tools._windows()
+            except Exception: return None
+        allowed=self._allowed_apps()
+        rows=[row for row in rows if canonical_app(row.get('app','')) in allowed]
+        choice=self._window_choice(text,self.context.get('_window_choices'))
+        if choice is not None:
+            hit=[row for row in rows if row.get('hwnd')==choice.get('hwnd') and canonical_app(row.get('app',''))==canonical_app(choice.get('app',''))]
+            return hit[0] if len(hit)==1 else None
+        if not query: return None
         aliases={'chrome':('크롬','chrome'),'edge':('엣지','edge'),'explorer':('탐색기','explorer'),'notepad':('메모장','notepad')}
-        selected=[]
+        named=re.match(r'^(.+?)\s*(?:창|window)(?:\s|에서|으로|로|을|를|에|$)',query)
+        phrase=named.group(1).strip(' "\'“”') if named else None
+        exact=[];prefix=[];alias=[]
         for row in rows:
             title=_window_text(row.get('title','')); app=canonical_app(row.get('app',''))
-            if (title and (title==query or (title in query and re.search(r'창|window',query)))) or any(alias+' 창' in query or alias+' window' in query for alias in aliases.get(app,())): selected.append(row)
-        return selected[0] if len(selected)==1 else None
+            if title and (title==query or title==phrase): exact.append(row)
+            elif title and len(phrase or query)>=2 and (title.startswith(query) or (phrase and title.startswith(phrase))): prefix.append(row)
+            if any(re.search(r'(?:^|\s)'+re.escape(value)+r'\s*(?:창|window)',query) for value in aliases.get(app,())): alias.append(row)
+        for selected in (exact,prefix,alias):
+            if selected: return selected[0] if len(selected)==1 else None
+        return None
     _DEICTIC_CONTROLS=frozenset(('그','이','저','거기','그거','해당','방금','앞서','it','there','this','that'))
     @staticmethod
     def _no_refind(text):
         return bool(re.search(r'(?:새로|다시)\s*찾지\s*말|재탐색\s*(?:하지\s*마|금지)|do\s+not\s+(?:re-?find|search again)|don.t\s+(?:re-?find|search again)',text,re.I))
     @staticmethod
     def _bare_type_text(text):
+        if Agent._negated(text): return None
         match=re.fullmatch(r'\s*(.+?)\s+(?:써(?:줘|주세요)?|입력해(?:줘|주세요)?|넣어(?:줘|주세요)?)\s*[.!]?\s*',text)
         if not match: return None
         literal=match.group(1).strip()
@@ -65,6 +125,7 @@ class Agent:
         return {'target_id':target.key,'text':literal}
     @staticmethod
     def _named_type_request(text):
+        if Agent._negated(text): return None
         match=re.search(r'([가-힣A-Za-z0-9_-]+)\s*(?:입력\s*)?(?:칸|필드|입력창|입력란)에(?:도)?\s+(.+?)\s+(?:넣어(?:줘|주세요)?|써(?:줘|주세요)?|입력해(?:줘|주세요)?)\s*[.!]?\s*$',text)
         if not match: return None
         field,literal=match.groups()
@@ -72,6 +133,7 @@ class Agent:
         return (field,literal) if literal else None
     @staticmethod
     def _named_select_request(text):
+        if Agent._negated(text): return None
         match=re.search(r'([가-힣A-Za-z0-9_-]+?)(?:은|는|을|를)\s+(.+?)(?:으)?로\s+(?:골라(?:줘|주세요)?|선택해(?:줘|주세요)?)\s*[.!]?\s*$',text)
         return match.groups() if match else None
     @staticmethod
@@ -159,6 +221,7 @@ class Agent:
         return [query for query in queries if query in reply and not field_matches(query,labels)]
     @staticmethod
     def _named_action_query(request):
+        if Agent._negated(request): return None
         if not re.search(r'눌러|누르고|클릭|써|넣어|입력|선택|click|press|type|select|押|入力|点击|输入|选择',request,re.I): return None
         match=re.search(r'[\"\'“「]?([가-힣A-Za-z0-9_-]+)[\"\'”」]?\s*(?:버튼|입력칸|입력란|필드|칸|button|field|ボタン|按钮)',request,re.I)
         if not match: match=re.search(r'\b(?:click|press)\s+(?:the\s+)?[\"\']?([A-Za-z0-9_-]+)',request,re.I)
@@ -168,6 +231,7 @@ class Agent:
         return None if query.casefold() in Agent._DEICTIC_CONTROLS else query
     @staticmethod
     def _named_find_query(request):
+        if Agent._negated(request): return None
         if not re.search(r'찾아|찾아줘|검색해|\bfind\b|\blocate\b',request,re.I): return None
         query=Agent._named_action_query(request+' 눌러')
         if query: return query
@@ -182,6 +246,7 @@ class Agent:
         if any(_window_text(query) in _window_text(q) for q in queries): return None
         return query
     def _deictic_action(self,text):
+        if self._negated(text): return None
         if not re.search(r'거기|여기|그거|해당',text): return None
         context=self._context_snapshot(); key=context.get('target_id'); target=self.tools.targets.get(key)
         if target is None or context.get('ambiguous') or len(context.get('candidates',[]))>1: return None
@@ -199,6 +264,7 @@ class Agent:
         return name,args
     def _named_click_followthrough(self,text,queries,records):
         from .tools import field_matches
+        if self._negated(text): return None
         query=self._named_action_query(text)
         if not query or self._read_only_request(text) or not re.search(r'눌러|클릭|\bclick\b|\bpress\b',text,re.I): return None
         if self._ordered_click_queries(text) or any(r['tool']=='click' for r in records): return None
@@ -291,7 +357,8 @@ class Agent:
             self._generation+=1; self._internal_handoff_transition=None; self._health_fired=set(); self._compacted_at=None; self._last_health_input=None; self._last_health_output=None
             self._revision+=1; self.session_id=session.get('id',session.get('session_id')); self.session_title=self._redact(session.get('title','')); self.handoff=self._redact(session.get('handoff',''))
             if self.model is not None: self.model.session_id=self.session_id
-            self.history=self._masked_history(session.get('history',[])); self.context={'window':None,'target':None,'last_action':None}
+            marks=list(self.context.get('_agent_input_windows',[]))
+            self.history=self._masked_history(session.get('history',[])); self.context={'window':None,'target':None,'last_action':None,**({'_agent_input_windows':marks} if marks else {})}
             self.tools.targets.clear(); self.tools.vision_targets.clear(); self.tools.region_targets.clear(); self.tools.close()
             self._turn_scope=None; self._resume_task=None
             self._handoff_seed=None
@@ -531,7 +598,8 @@ class Agent:
         self._password_secrets.clear()
         self._resume_task=None
         with self._state_lock:
-            self._revision+=1; self.history=[]; self.context={'window':None,'target':None,'last_action':None}; self.tools.targets.clear(); self.tools.vision_targets.clear(); self.tools.region_targets.clear(); self.tools.close()
+            marks=list(self.context.get('_agent_input_windows',[]))
+            self._revision+=1; self.history=[]; self.context={'window':None,'target':None,'last_action':None,**({'_agent_input_windows':marks} if marks else {})}; self.tools.targets.clear(); self.tools.vision_targets.clear(); self.tools.region_targets.clear(); self.tools.close()
         self.emit('context',self._context_snapshot())
     def _approval(self,name,args):
         self._approved=None; self._council_denied=False; self._auto_rule=None
@@ -652,6 +720,7 @@ class Agent:
         from cueglide.core import normalize
         from cueglide.launch import parse
         text=normalize(text).strip(' .!?。！？')
+        if Agent._negated(text): return None
         if parse(text): return 'open_app',{'name':parse(text)}
         windows=(r'(?:열린\s*창|창\s*목록)(?:을|를)?\s*(?:알려\s*줘|보여\s*줘|보여주세요|알려주세요)?',
                  r'(?:list|show)(?:\s+me)?(?:\s+the)?\s+(?:open\s+)?windows',r'what\s+windows(?:\s+are\s+open)?',
@@ -686,10 +755,18 @@ class Agent:
         transport_session=self.session_id
         self.tools.session_id=transport_session
         self.tools.transport_emit=lambda kind,data:self.emit(kind,dict(data,turn=turn,session_id=transport_session))
-        resolved_candidate=False; window_question=None; restore_window=None
+        resolved_candidate=False; window_question=None; restore_window=None; choice_task=None
         with self._state_lock:
             tracked=hasattr(self.tools.desktop,'previous_foreground_hwnd') or hasattr(self.tools.desktop,'foreground_hwnd')
+            if tracked and self.context.get('_agent_input_windows'):
+                # Agent-typed marks survive reset/session restore; drop them only once the window has closed.
+                try: alive={row.get('hwnd') for row in self.tools._windows()}
+                except Exception: alive=None
+                if alive is not None: self.context['_agent_input_windows']=[hwnd for hwnd in self.context['_agent_input_windows'] if hwnd in alive]
+            choices=self.context.get('_window_choices') if tracked else None
             requested=self._requested_window(text) if tracked else None
+            if requested is not None and isinstance(choices,dict) and self._window_choice(text,choices) is not None and len(text.strip())<=24 and choices.get('task'):
+                choice_task=choices['task']
             acted=self.context.get('_last_acted_window') if tracked else None
             if requested is not None or acted or (tracked and not self.context.get('_window_explicit')) or not self.context.get('window'):
                 row=requested or self._bootstrap_window(emit=not bool(acted))
@@ -698,7 +775,11 @@ class Agent:
                     except Exception: existing=None
                     if existing is None or (row or {}).get('hwnd')!=acted['hwnd']:
                         if existing is not None and self._continuation_request(text): restore_window=existing
+                        elif self._prohibition_only(text): pass
                         else:
+                            offered={'previous':{'hwnd':acted['hwnd'],'app':acted.get('app','')} if existing is not None else None,
+                                     'foreground':{'hwnd':row['hwnd'],'app':row.get('app','')} if row else None,'task':self._redact(text)}
+                            choices={key:value for key,value in offered.items() if value}
                             old=self._redact(self._clean(acted.get('title','이전 작업 창')))
                             new=self._redact(self._clean((row or {}).get('title','현재 전경을 확인할 수 없는 창')))
                             window_question=f'어느 창에서 진행할까요? 이전 작업 창: {old}. 현재 전경 창: {new}. 사용할 창 이름을 알려 주세요.'
@@ -707,10 +788,11 @@ class Agent:
                 if row is not None or tracked:
                     if (self.context.get('window') or {}).get('hwnd')!=(row or {}).get('hwnd'):
                         marks=self.context.get('_agent_input_windows',[])
-                        self.context={'window':row,'target':None,'target_id':None,'last_action':None,'_agent_input_windows':marks,**({'_last_acted_window':acted} if acted and requested is None else {})}
+                        self.context={'window':row,'target':None,'target_id':None,'last_action':None,'_agent_input_windows':marks,**({'_last_acted_window':acted} if acted and requested is None else {}),**({'_window_choices':choices} if choices else {})}
                         self.tools.targets.clear(); self.tools.vision_targets.clear(); self.tools.region_targets.clear(); self.tools.close()
                     else: self.context['window']=row
                     self.context['_window_explicit']=requested is not None
+                    if choices: self.context['_window_choices']=choices
             if tracked or self.context.get('_window_explicit'):
                 self.context['_bound_hwnd']=(self.context.get('window') or {}).get('hwnd',0)
                 self.tools._capture_bound_hwnd=self.context['_bound_hwnd']
@@ -722,10 +804,10 @@ class Agent:
                 if re.search(r'다른|말고|other|another|別|另',query): choices=[item for item in candidates if item['id']!=self.context.get('_last_acted_target')]
                 if len(choices)==1 and choices[0]['id'] in self.tools.targets:
                     chosen=choices[0]; self.context['target_id']=chosen['id']; self.context['target']={'name':chosen['name'],'role':chosen['role'],'source':chosen['source']}; self.context['ambiguous']=False
-                    resolved_candidate=self.context.get('_candidate_action')=='click'
+                    resolved_candidate=self.context.get('_candidate_action')=='click' and not self._negated(text.replace('말고',''))
         self._turn_scope=None
         resume=text.strip().casefold() in ('계속','continue','続けて','继续') and self._resume_task is not None
-        self._active_task=self._resume_task if resume else self._redact(text)
+        self._active_task=self._resume_task if resume else choice_task or self._redact(text)
         self._resume_task=None
         self._budget={'used':0.0,'limit':self.effective_max_steps,'admin_cap':self.admin_cap,'stopped':False}
         self._stop_reason=None; self._stop_vars={}
@@ -739,8 +821,15 @@ class Agent:
                 self.context['_typed_this_turn']=False
                 self.history.append({'role':'user','content':text})
             if self.execution_state=='starting': self._transition_execution('active')
+            if self._prohibition_only(text):
+                self.emit('claim_guard',{'turn':turn,'reason':'user_prohibition','retry':False})
+                answer='요청하신 대로 아무것도 누르거나 입력하지 않았습니다. 다른 작업이 필요하면 알려 주세요.' if self.lang=='ko' else 'As requested, nothing was clicked or typed. Tell me if you need anything else.'
+                return answer
             if window_question:
                 answer=window_question; return answer
+            if choice_task:
+                # The answer picked one of the offered windows: continue the original request there.
+                text=choice_task
             if restore_window is not None: self.tools._focus_for_input(restore_window,allow_unbound=True)
             self._status('thinking')
             with self._state_lock: assistant_name=self.name
@@ -782,6 +871,10 @@ class Agent:
                 return None
             window_recovery=None; window_retried=False; pending_window_call=None; windows_verified_empty=False
             ordered=self._ordered_click_queries(text); ordered_index=0; ordered_ids=set()
+            prohibited=self._prohibited_queries(text)
+            def field_matches_any(queries,target):
+                from .tools import field_matches
+                return any(field_matches(query,[target]) for query in queries)
             def ordered_call(name,args):
                 identity=uuid.uuid4().hex; ordered_ids.add(identity); resolved_action_ids.add(identity)
                 return {'id':identity,'function':{'name':name,'arguments':json.dumps(args,ensure_ascii=False)}}
@@ -939,6 +1032,8 @@ class Agent:
                             requested=self._different_named_control(text,self.tools.targets[bound].label,getattr(self.tools.targets[bound],'aliases',()))
                             if requested: binding_error={'ok':False,'key':'server.error.find_first','say':'요청한 '+requested+' 대상은 직전 대상과 다릅니다. 요청한 입력칸이나 버튼을 먼저 확인하겠습니다.','next_action':{'tool':'find','args':{'query':requested}},'reason_code':'different_named_control'}
                             elif not args.get('window'): args=dict(args,target_id=bound)
+                            if prohibited and field_matches_any(prohibited,self.tools.targets[bound]):
+                                binding_error={'ok':False,'say':'사용자가 이 대상을 조작하지 말라고 요청했으므로 실행하지 않았습니다.','reason_code':'user_prohibited'}
                     if name=='type_text':
                         if self.tools.is_secret(args,self._context_snapshot()) and len(args.get('text',''))>=4:
                             self._secrets.add(args['text'])
@@ -1000,7 +1095,7 @@ class Agent:
                             if self._revision==revision and (result['ok'] or not self._cancel.is_set()): self.context=working
                             if result['ok'] and name in ('click','type_text','select_option'): self.context['_last_acted_target']=args.get('target_id') or working.get('target_id')
                             if result['ok'] and name in ('click','type_text','select_option','press_keys') and working.get('window'):
-                                self.context['_last_acted_window']=copy.deepcopy(working['window'])
+                                self.context['_last_acted_window']=copy.deepcopy(working['window']); self.context.pop('_window_choices',None)
                             if result.get('ambiguous'):
                                 self.context['_candidate_window']=(working.get('window') or {}).get('hwnd')
                                 self.context['_candidate_action']='click' if re.search(r'눌러|클릭|click|押|点击',text,re.I) else None
@@ -1133,6 +1228,8 @@ class Agent:
             answer=self._redact(answer)
             self.emit('error',{'text':answer})
         finally:
+            # A per-turn capture binding must never leak into warm() or later turns.
+            self.tools._capture_bound_hwnd=None
             answer=self._strip_tool_echo(self._redact(answer)) or msg('server.agent.not_performed',self.lang,reason='실행 결과를 확인해 주세요.')
             if self._read_only_request(text):
                 answer,filtered=self._read_only_page_filter(answer,'\n'.join(observed_page),self.lang)

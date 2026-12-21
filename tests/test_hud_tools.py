@@ -1634,3 +1634,13 @@ def test_adversarial_bidi_payee_system_keys_and_unverified_shell_enter():
     for app in ('explorer','cmd.exe','powershell.exe','windowsterminal.exe'):
         assert classify({'name':'press_keys','args':{'keys':'enter'}},{'window':{'hwnd':1,'app':app}})=='sensitive'
     assert classify({'name':'press_keys','args':{'keys':'enter'}},{'window':{'hwnd':1,'app':'chrome'}})=='unpermitted'
+
+
+def test_window_text_strips_all_default_ignorables():
+    from cueglide.hud.tools import _window_text, classify_risk
+    for label in ('삭\u3164제','삭\uffa0제','삭\u1160제','De\u2060lete','Del\u180bete','삭\U000e0001제','Pa\U0001d173y'):
+        assert _window_text(label) in ('삭제','delete','pay'),repr(label)
+        assert classify_risk({'name':'click','args':{'target_id':'x'}},{'target':{'name':label}})=='high',repr(label)
+    assert _window_text('ＤＥＬＥＴＥ')=='delete' and _window_text('a\u200bb')=='ab'
+    # Bidi-reversed labels are still read visually.
+    assert classify_risk({'name':'click','args':{'target_id':'x'}},{'target':{'name':'\u202eeteleD\u202c'}})=='high'

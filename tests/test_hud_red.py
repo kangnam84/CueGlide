@@ -871,3 +871,117 @@ uiPolicy.voice=false;state='idle';startVoice();assert.equal(starts,1);
 
 if __name__ == '__main__':
     unittest.main()
+
+
+# --- RED review of cf0d2b8 (2026-12-21). Each test below FAILS on cf0d2b8 and
+# demonstrates one product defect; product code is intentionally not changed.
+
+class _ReviewDesktop:
+    def __init__(self,rows,foreground,targets):
+        self.calls=[];self.rows=rows;self.fg=foreground;self.targets=targets
+    def document_state(self,hwnd):return {'hwnd':hwnd,'title':'Stable fake document'}
+    def list_windows(self):return self.rows
+    def foreground_hwnd(self):return self.fg[0]
+    def previous_foreground_hwnd(self):return self.fg[0]
+    def focus_window(self,window):self.calls.append(('focus',window['hwnd']))
+    def snapshot(self,hwnd):self.calls.append(('snapshot',hwnd));return list(self.targets)
+    def click(self,hwnd,target):self.calls.append(('click',target.key));return '클릭했습니다.'
+    def type_text(self,hwnd,text,target=None):self.calls.append(('type',hwnd,text))
+    def press_keys(self,hwnd,keys,target=None):self.calls.append(('keys',hwnd,keys))
+
+
+class _ReviewScript:
+    def __init__(self,*items):self.items=list(items);self.messages=[]
+    def __call__(self,messages,schema):
+        self.messages.append(messages)
+        return self.items.pop(0) if self.items else {'content':'알겠습니다.'}
+
+
+def _review_agent(rows,targets,script,foreground=1):
+    from cueglide.hud.tools import Tools as _Tools
+    desktop=_ReviewDesktop(rows,[foreground],targets);events=[]
+    def emit(kind,data):
+        events.append((kind,data))
+        if kind=='approval':agent.approve(data['id'],True)
+    agent=Agent(emit,_Tools(desktop),script);agent.mode='auto'
+    return agent,desktop,events
+
+
+def test_cf0d2b8_negated_named_click_is_not_synthesized():
+    """agent.py _named_click_followthrough/_named_action_query ignore negation.
+
+    "저장 버튼 클릭하지 마" (do not click Save): the model only acknowledges,
+    the named-action recovery runs find('저장') and the followthrough then
+    synthesizes click(save). The user's explicit prohibition is executed and
+    the reply still says "알겠습니다".
+    """
+    from cueglide.core import Target
+    agent,desktop,events=_review_agent([{'hwnd':1,'title':'Form','app':'msedge.exe'}],
+        [Target('save','저장','Button',(0,0,10,10))],_ReviewScript({'content':'알겠습니다. 누르지 않겠습니다.'}))
+    agent.chat('저장 버튼 클릭하지 마')
+    assert not [c for c in desktop.calls if c[0]=='click'],desktop.calls
+
+
+def test_cf0d2b8_window_question_accepts_its_own_offered_choices():
+    """agent.py chat() window_question path (~L695-705) + _requested_window.
+
+    After acting in window 1 the user's foreground becomes window 2. A
+    non-continuation request asks "이전 작업 창: … 현재 전경 창: … 사용할 창
+    이름을 알려 주세요". Answering with either offered label ("현재 전경 창",
+    "이전 작업 창") re-asks the identical question forever; only typing the
+    exact (possibly redacted) title escapes the loop.
+    """
+    from cueglide.core import Target
+    rows=[{'hwnd':1,'title':'Practice form','app':'msedge.exe'},{'hwnd':2,'title':'External user browser','app':'chrome.exe'}]
+    agent,desktop,_=_review_agent(rows,[Target('name','이름','Edit',(0,0,10,10))],
+        _ReviewScript({'tool_calls':[call('find',query='이름'),call('click',target_id='name')]},{'content':'클릭했습니다'}))
+    agent.chat('이름 칸 눌러');desktop.fg[0]=2
+    agent.model=_ReviewScript({'content':'요약'})
+    question=agent.chat('페이지 내용 요약해줘')
+    assert '현재 전경 창' in question and '이전 작업 창' in question
+    for answer,expected in (('현재 전경 창',2),('이전 작업 창',1)):
+        agent.model=_ReviewScript({'content':'요약'})
+        reply=agent.chat(answer)
+        assert reply!=question and (agent.context.get('window') or {}).get('hwnd')==expected,(answer,reply)
+
+
+def test_cf0d2b8_reset_keeps_enter_after_agent_typed_text_high():
+    """agent.py reset() (~L534) rebuilds context without _agent_input_windows.
+
+    The agent typed into window 1; /api/reset clears the conversation but not
+    the field. tools.py classify_risk (~L272) then rates Enter in the same
+    window 'reversible', so agent-typed text is submitted without the high
+    approval that the same Enter gets before the reset.
+    """
+    from cueglide.core import Target
+    from cueglide.hud.tools import classify_risk
+    agent,desktop,_=_review_agent([{'hwnd':1,'title':'Form','app':'msedge.exe'}],
+        [Target('q','검색어','Edit',(0,0,10,10))],
+        _ReviewScript({'tool_calls':[call('find',query='검색어'),call('click',target_id='q'),call('type_text',target_id='q',text='rm -rf')]},{'content':'입력했습니다'}))
+    agent.chat('검색어 칸에 rm -rf 입력해')
+    assert ('type',1,'rm -rf') in desktop.calls
+    enter={'name':'press_keys','args':{'keys':'enter'}}
+    before=dict(agent._context_snapshot(),window={'hwnd':1,'app':'msedge.exe'})
+    assert classify_risk(enter,before)=='high'
+    agent.reset()
+    after=dict(agent._context_snapshot(),window={'hwnd':1,'app':'msedge.exe'})
+    assert classify_risk(enter,after)=='high'
+
+
+import pytest as _pytest
+
+
+@_pytest.mark.parametrize('name,label',[
+    ('click','삭\ufe00제'),('click','Dele\ufe0fte'),('click','Dele\u034fte'),('click','결\U000e0100제'),
+    ('click','삭\u115f제'),('type_text','비밀\ufe00번호'),('type_text','pass\u034fword')])
+def test_cf0d2b8_invisible_default_ignorables_do_not_lower_risk(name,label):
+    """tools.py _window_text (~L312) strips only category Cf before risk_match.
+
+    Default-ignorable code points outside Cf (variation selectors U+FE00-FE0F
+    and U+E0100-E01EF, combining grapheme joiner U+034F, Hangul fillers
+    U+115F/U+1160/U+3164/U+FFA0) render invisibly, so a page label that reads
+    "삭제"/"Delete"/"비밀번호" is classified 'reversible' instead of 'high'.
+    """
+    from cueglide.hud.tools import classify_risk
+    args={'target_id':'x'} if name=='click' else {'target_id':'x','text':'abc'}
+    assert classify_risk({'name':name,'args':args},{'target':{'name':label},'window':{'hwnd':1,'app':'msedge.exe'}})=='high'
