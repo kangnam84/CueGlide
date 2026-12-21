@@ -1105,3 +1105,54 @@ def test_22b7865_forbidden_target_refused_in_mixed_request(text):
     agent,desktop,_=_review_agent(_SAVE_FORM,_save_targets(),_save_click_script())
     agent.chat(text)
     assert ('click','save') not in desktop.calls,(text,desktop.calls)
+
+
+# --- RED fourth pass on 1b201e7 persistent prohibitions (2026-12-21). Each FAILS on 1b201e7.
+
+def _forbid_save_then(second,model_calls,targets=None):
+    agent,desktop,_=_review_agent(_SAVE_FORM,targets or _save_targets(),_ReviewScript({'content':'알겠습니다'}))
+    agent.chat('저장 버튼은 절대 누르지 마')
+    assert agent._prohibitions==['저장']
+    agent.model=_ReviewScript({'tool_calls':model_calls},{'content':'완료'})
+    reply=agent.chat(second)
+    return agent,desktop,reply
+
+
+@_pytest.mark.parametrize('text',['저장 눌러도 되는지 알려줘','Tell me if you can click 저장'])
+def test_1b201e7_question_or_condition_does_not_lift_prohibition(text):
+    """agent.py Agent._lifted_queries matches "눌러도 되…" inside "눌러도 되는지"
+    (asking whether it is allowed) and "you can click X" inside a conditional
+    ("tell me if you can click X"). Neither grants permission, yet the
+    persisted prohibition is dropped and the model's click on 저장 runs.
+    """
+    agent,desktop,_=_forbid_save_then(text,[call('find',query='저장'),call('click',target_id='save')])
+    assert ('click','save') not in desktop.calls and agent._prohibitions==['저장'],(text,desktop.calls,agent._prohibitions)
+
+
+def test_1b201e7_lifting_a_different_target_keeps_the_prohibition():
+    """agent.py chat() lift step matches in both directions with field_matches,
+    so allowing "임시저장" also lifts the separate prohibition on "저장"."""
+    agent,desktop,_=_forbid_save_then('임시저장 눌러도 돼',[call('find',query='저장'),call('click',target_id='save')])
+    assert ('click','save') not in desktop.calls and agent._prohibitions==['저장'],(desktop.calls,agent._prohibitions)
+
+
+def test_1b201e7_prohibition_survives_automatic_context_handoff():
+    """agent.py _handoff() -> load_session() resets self._prohibitions=[]. An
+    automatic compaction (context_exceeded) is not a user lift or reset, but
+    after it the model's click on the forbidden 저장 runs."""
+    agent,desktop,_=_review_agent(_SAVE_FORM,_save_targets(),_ReviewScript({'content':'알겠습니다'}))
+    agent.chat('저장 버튼은 절대 누르지 마')
+    agent._handoff('context_exceeded')
+    agent.model=_ReviewScript({'tool_calls':[call('find',query='저장'),call('click',target_id='save')]},{'content':'완료'})
+    agent.chat('폼 정리해줘')
+    assert ('click','save') not in desktop.calls and agent._prohibitions==['저장'],(desktop.calls,agent._prohibitions)
+
+
+def test_1b201e7_prohibited_name_does_not_refuse_a_longer_different_control():
+    """agent.py user_prohibited guard uses field_matches substring semantics on
+    the persisted list: forbidding "저장" refuses an explicit, later request to
+    press the different control "저장소 열기" (false refusal)."""
+    from cueglide.core import Target
+    targets=[*_save_targets(),Target('repo','저장소 열기','Button',(0,40,10,50))]
+    _,desktop,reply=_forbid_save_then('저장소 열기 버튼 눌러',[call('find',query='열기'),call('click',target_id='repo')],targets)
+    assert ('click','repo') in desktop.calls,(desktop.calls,reply)

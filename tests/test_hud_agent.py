@@ -1993,3 +1993,59 @@ def test_window_task_replays_only_once():
     second=Script({'content':'요약입니다'}); agent.model=second
     reply=agent.chat('1번')
     assert not second.messages and '다시 말씀' in reply
+
+
+# --- BLUE round 4: RED review of 1b201e7 ---------------------------------------
+
+def test_only_declarative_permission_lifts():
+    for text in ('저장 눌러도 되는지 알려줘','저장 눌러도 돼?','저장 눌러도 되나요','저장 눌러도 될까','Tell me if you can click 저장',
+                 'can you click 저장?','whether you can press Save','Can I press Save'):
+        assert Agent._lifted_queries(text)==[],text
+    for text,name in (('이제 저장 눌러도 돼','저장'),('저장 눌러도 됩니다.','저장'),('you can press Save now','Save'),("it's ok to click 저장",'저장')):
+        assert Agent._lifted_queries(text)==[name],text
+
+
+def test_control_key_is_exact_after_normalization():
+    key=Agent._control_key
+    for label in ('저장','저장하기','저장(S)','저장(&S)','"저장 버튼"','저장…','저장...','저\u200b장'):
+        assert key(label)=='저장',label
+    assert key('&Save...')==key('Save button')=='save'
+    for other in ('임시저장','저장소 열기','자동 저장'):
+        assert key(other)!='저장',other
+
+
+def _forbid_then(second,calls_script,extra=()):
+    from cueglide.core import Target
+    targets=[Target('save','저장하기','Button',(0,0,10,10)),Target('save_s','저장(S)','Button',(0,20,10,30)),
+             Target('repo','저장소 열기','Button',(0,40,10,50)),Target('draft','임시저장','Button',(0,60,10,70)),*extra]
+    agent,_,_,_,calls,events=_two_window_agent(Script({'content':'알겠습니다'}),targets)
+    agent.chat('저장 버튼은 절대 누르지 마')
+    agent.model=Script({'tool_calls':calls_script},{'content':'완료'},{'content':'완료'})
+    agent.chat(second)
+    return agent,calls,events
+
+
+def test_guard_blocks_decorated_labels_and_names_the_forbidden_name():
+    for key,query in (('save','저장하기'),('save_s','저장(S)')):
+        agent,calls,events=_forbid_then('폼 정리해줘',[call('find',query=query),call('click',target_id=key)])
+        assert ('click',key) not in calls,key
+        assert key in agent.tools.targets  # the click was reachable; only the guard stopped it
+    agent,calls,events=_forbid_then('폼 정리해줘',[call('find',query='저장하기'),call('click',target_id='save')])
+    said=json.dumps([m for m in agent.model.messages[-1] if m.get('role')=='tool'],ensure_ascii=False)
+    assert 'user_prohibited' in said and '이제 저장 눌러도 돼' in said and '저장하기 눌러도' not in said
+
+
+def test_guard_allows_different_longer_controls_and_lift_is_exact():
+    agent,calls,_=_forbid_then('저장소 열기 버튼 눌러',[call('find',query='저장소 열기'),call('click',target_id='repo')])
+    assert ('click','repo') in calls and agent._prohibitions==['저장']
+    agent,calls,_=_forbid_then('임시저장 눌러도 돼',[call('find',query='저장하기'),call('click',target_id='save')])
+    assert ('click','save') not in calls and agent._prohibitions==['저장']
+
+
+def test_prohibitions_survive_automatic_handoff_but_not_user_switch():
+    agent,_,_,_,_,_=_two_window_agent(Script({'content':'알겠습니다'}))
+    agent.chat('저장 버튼은 절대 누르지 마')
+    agent._handoff('context_exceeded')
+    assert agent._prohibitions==['저장'] and '"user_prohibitions": ["저장"]' in agent.handoff
+    agent.load_session({'id':'user-picked','history':[]})
+    assert agent._prohibitions==[]
