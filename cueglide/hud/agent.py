@@ -35,43 +35,84 @@ class Agent:
         return row
     # Prohibitions ("저장 버튼 클릭하지 마", "…말고", "don't click") never authorize
     # synthetic follow-through, window restore or deterministic recovery actions.
-    _NEGATION=re.compile(r'[가-힣]\s*(?:지|진)\s*(?:마|말|않)|말고|안\s*(?:돼|되|된|됨|됩)|금지|노노|ㄴㄴ|(?:클릭|누르기|입력|선택|터치)\s*(?:[xX✕✖×❌](?![A-Za-z0-9])|하면\s*안)|\b(?:don.?t|do\s+not|never|avoid|without)\b|ないで|な(?:いで)?ください|不要|别|禁止',re.I)
+    # "지 마/말/않" must close a verb ending: no space between stem and 지, and the
+    # 마/말/않 must end there (so "페이지 마지막", "이미지 마스크", "메시지 말해" are not negations).
+    _NEGATION=re.compile(r'[가-힣](?:지|진)\s*(?:마(?:요|세요|라|십시오|시오)?(?![가-힣])|말(?:고|아|자|라|길|것|든지|도록)|않(?:아|고|게|도|기|았|는|으|을))|말고|빼고'
+                         r'|(?:면|으면|선|서는|서)\s*안\s*(?:돼|되|된|됨|됩)|금지|(?<![가-힣])(?:노노|ㄴㄴ)(?![가-힣])'
+                         r'|(?:클릭|누르기|입력|선택|터치)\s*(?:[xX✕✖×❌](?![A-Za-z0-9])|하면\s*안)'
+                         r'|\b(?:don.?t|do\s+not|never|avoid)\b|\bwithout\s+(?:click|press|tap|hit|typ|select|open|choos|touch|push|submit)'
+                         r'|ないで|な(?:いで)?ください|不要|别|禁止',re.I)
+    # English idioms whose "don't/never" does not govern the requested action.
+    _IDIOMS=re.compile(r"\b(?:don.?t|do\s+not)\s+(?:forget|hesitate|worry|mind)\b|\bnever\s*mind\b|\bnevermind\b",re.I)
     _POSITIVE_ACTION=re.compile(r'눌러|누르고|누른\s*(?:후|뒤|다음)|클릭해|클릭하고|클릭한\s*(?:후|뒤|다음)|입력해|입력하고|써\s*줘|써\s*주세요|쓰고|넣어|넣고|선택해|선택하고|골라|열어|열고|이동해|가\s*줘|저장해|제출해|지워|삭제해|\b(?:and|then|but|instead)\b',re.I)
+    _ENGLISH_ACTION=r'(?:click|press|tap|hit|push|type|select|open|choose|enter|submit)'
     _ADVERBS=r'(?:\s*(?:절대(?:로)?|결코|제발|아예|꼭|함부로|실수로라도|절대루))*'
+    _PARTICLES=('만은','만큼은','만','은','는','을','를','도','이','가')
     @staticmethod
     def _plain(text):
         """Drop invisible default-ignorable characters before any intent matching."""
         from .tools import _ignorable
         return ''.join(c for c in str(text or '') if not _ignorable(c))
     @staticmethod
+    def _negation_text(text):
+        return Agent._IDIOMS.sub(' ',Agent._plain(text))
+    @staticmethod
     def _negated(text):
-        return bool(Agent._NEGATION.search(Agent._plain(text)))
+        return bool(Agent._NEGATION.search(Agent._negation_text(text)))
+    @staticmethod
+    def _positive_english(text):
+        """An English action verb that is not itself the object of a negation."""
+        # Drop each negated clause (up to the next clause boundary), then look for any action verb left.
+        rest=re.sub(r"\b(?:don.?t|do\s+not|never|not|avoid|without)\b.*?(?=[,;.!]|\b(?:and|then|but|just|instead)\b|$)",' ',text,flags=re.I)
+        return bool(re.search(r'\b'+Agent._ENGLISH_ACTION+r'\b',rest,re.I))
     @staticmethod
     def _prohibition_only(text):
         """True when the whole request only forbids actions and asks for nothing else."""
-        text=Agent._plain(text).strip()
-        if not Agent._negated(text) or Agent._POSITIVE_ACTION.search(text): return False
-        korean=re.search(r'[가-힣]\s*(?:지|진)\s*(?:마(?:세요|라|요)?|말아(?:\s*(?:줘|주세요|요))?|말(?:\s*것)?|않아도\s*(?:돼|됩니다|된다))\s*[.!~。]*\s*$|(?:금지|노노|ㄴㄴ|[xX✕✖×❌])\s*[.!~]*\s*$|안\s*(?:돼|됨|된다|됩니다|돼요|되요)\s*[.!~。]*\s*$',text)
-        english=re.fullmatch(r'\s*(?:please\s+)?(?:don.?t|do\s+not|never)\s+[^,;]+?[.!]*\s*',text,re.I)
+        text=Agent._negation_text(text).strip()
+        # "눌러서는 안 돼" / "클릭하면 안 됨": the verb inside a negated form is not a positive request.
+        rest=re.sub(r'[가-힣]+(?:선|서는|서|면|으면)\s*안\s*(?:돼|되|된|됨|됩)[가-힣]*',' ',text)
+        if not Agent._negated(text) or Agent._POSITIVE_ACTION.search(rest) or Agent._positive_english(text): return False
+        korean=re.search(r'[가-힣](?:지|진)\s*(?:마(?:세요|라|요)?|말아(?:\s*(?:줘|주세요|요))?|말(?:\s*것)?|않아도\s*(?:돼|됩니다|된다))\s*[.!~。]*\s*$|(?:금지|(?<![가-힣])노노|(?<![가-힣])ㄴㄴ|[xX✕✖×❌])\s*[.!~]*\s*$|(?:면|으면|선|서는|서)\s*안\s*(?:돼|됨|된다|됩니다|돼요|되요)\s*[.!~。]*\s*$',text)
+        english=re.fullmatch(r'\s*(?:please\s+)?(?:don.?t|do\s+not|never)\s+(?:ever\s+)?'+Agent._ENGLISH_ACTION+r'\w*\b[^,;]*?[.!]*\s*',text,re.I)
         return bool(korean or english)
+    @staticmethod
+    def _strip_particle(value):
+        for particle in Agent._PARTICLES:
+            if len(value)>len(particle)+1 and value.endswith(particle) and re.fullmatch(r'[가-힣]+',value): return value[:-len(particle)]
+        return value
     @staticmethod
     def _prohibited_queries(text):
         """Control names the user explicitly said not to touch."""
         found=[]; adverbs=Agent._ADVERBS
-        name=r'[\"\'“「]?([가-힣A-Za-z0-9_-]+?)[\"\'”」]?\s*(?:버튼|입력칸|입력란|필드|칸|button|field)?\s*(?:은|는|을|를|도)?'
-        verb=r'(?:누르|클릭\s*(?:을|은)?\s*하|입력\s*(?:을|은)?\s*하|선택\s*(?:을|은)?\s*하|터치\s*하|쓰|넣|건드리|만지|열|지우|삭제\s*하)'
-        patterns=(name+adverbs+r'\s*'+verb+r'\s*(?:지|진)\s*(?:마|말|않)',
+        name=r'[\"\'“「]?([가-힣A-Za-z0-9_-]+?)[\"\'”」]?\s*(?:버튼|입력칸|입력란|필드|칸|button|field)?\s*(?:만큼은|만은|만|은|는|을|를|도|이|가)?'
+        verb=r'(?:누르|클릭\s*(?:을|은)?\s*하|입력\s*(?:을|은)?\s*하|선택\s*(?:을|은)?\s*하|터치\s*하|쓰|넣|건드리|건들|손\s*대|만지|열|지우|삭제\s*하)'
+        conjugated=r'(?:눌러|클릭\s*해|입력\s*해|선택\s*해|터치\s*해|써|넣어|건드려|건들어|손\s*대|만져|열어|지워|삭제\s*해)'
+        patterns=(name+adverbs+r'\s*'+verb+r'(?:지|진)\s*(?:마|말|않)',
                   name+adverbs+r'\s*(?:클릭|누르기|입력|선택|터치)\s*(?:[xX✕✖×❌](?![A-Za-z0-9])|하면\s*안)',
                   name+adverbs+r'\s*'+verb+r'\s*(?:면|으면)\s*안',
+                  name+adverbs+r'\s*'+conjugated+r'\s*(?:선|서는|서)\s*안\s*(?:돼|되|된|됨|됩)',
+                  name+adverbs+r'\s*(?:(?:클릭|누르기|입력|선택|터치|조작|사용)\s*)?금지',
                   name+r'\s*말고',
-                  name+r'\s*(?:노노|ㄴㄴ)',
+                  name+r'\s*(?:노노|ㄴㄴ)(?![가-힣])',
                   r'\b(?:don.?t|do\s+not|never|avoid)\s+(?:ever\s+)?(?:click(?:ing)?|press(?:ing)?|hit(?:ting)?|tap(?:ping)?|push(?:ing)?|choos(?:e|ing)|open(?:ing)?|select(?:ing)?|touch(?:ing)?|typ(?:e|ing)\s+(?:in(?:to)?|on))\s+(?:on\s+)?(?:the\s+)?[\"\'“]?([가-힣A-Za-z0-9_-]+)')
-        skip={'절대','절대로','결코','제발','아예','꼭','함부로','절대루'}
-        plain=Agent._plain(text)
+        skip={'절대','절대로','결코','제발','아예','꼭','함부로','절대루','버튼','칸','필드'}
+        plain=Agent._negation_text(text)
         for pattern in patterns:
             for match in re.finditer(pattern,plain,re.I):
-                value=match.group(1)
+                value=Agent._strip_particle(match.group(1) or '')
                 if value and value.casefold() not in Agent._DEICTIC_CONTROLS and value not in skip and not value.endswith(('지','진')) and value not in found: found.append(value)
+        return found
+    @staticmethod
+    def _lifted_queries(text):
+        """Names the user explicitly allows again ("이제 저장 눌러도 돼", "you can press Save now")."""
+        plain=Agent._plain(text); found=[]
+        patterns=(r'([가-힣A-Za-z0-9_-]+?)\s*(?:버튼|입력칸|입력란|필드|칸)?\s*(?:은|는|을|를|도)?\s*(?:이제\s*)?(?:눌러도|클릭해도|입력해도|선택해도|써도|넣어도|건드려도|만져도|열어도)\s*(?:돼|되|됩니다|괜찮|좋아)',
+                  r'\b(?:you\s+(?:can|may)|it.?s\s+(?:ok|okay|fine)\s+to|go\s+ahead\s+and)\s+(?:now\s+)?'+Agent._ENGLISH_ACTION+r'\s+(?:on\s+)?(?:the\s+)?[\"\'“]?([가-힣A-Za-z0-9_-]+)')
+        for pattern in patterns:
+            for match in re.finditer(pattern,plain,re.I):
+                value=Agent._strip_particle(match.group(1))
+                if value.casefold() in ('이제','now'): continue
+                if value not in found: found.append(value)
         return found
     def _continuation_request(self,text):
         if self._negated(text): return False
@@ -196,6 +237,8 @@ class Agent:
     def _different_named_control(text,label,aliases=()):
         from .tools import _window_text
         labels=[label,*aliases]
+        # "Never mind the name field, just click Save": the dismissed clause names no requested control.
+        text=re.sub(r'\b(?:never\s*mind|nevermind|forget\s+(?:about\s+)?)\b.*?(?=\bjust\b|\binstead\b|[,.;]|$)',' ',Agent._plain(text),flags=re.I)
         if any(_window_text(value) and _window_text(value) in _window_text(text) for value in labels): return None
         groups=(('이메일',r'이메일|\be-?mail\b'),('전화',r'전화|휴대폰|\bphone\b'),('이름',r'이름|\bname\b'),('비밀번호',r'비밀번호|\bpassword\b'),('지역',r'지역|\bregion\b'),('가입하기',r'가입하기|\bsign up\b'),('제출하기',r'제출하기|\bsubmit\b'))
         found=[(match.start(),name,pattern) for name,pattern in groups for match in re.finditer(pattern,text,re.I)]
@@ -323,7 +366,7 @@ class Agent:
         self.lang='ko'; self._audit_args={}
         self._secrets=set()
         self._password_secrets=set()
-        self._turn_scope=None; self._auto_rule=None; self._window_task=None
+        self._turn_scope=None; self._auto_rule=None; self._window_task=None; self._prohibitions=[]
         self.max_steps=None; self._budget={'used':0.0,'limit':None,'admin_cap':None,'stopped':False}; self._resume_task=None; self._active_task=''; self._stop_reason=None
         self.session_id=None; self.session_title=''; self.handoff=''; self._handoff_callback=None; self.context_budget=None
         self.model_summary_enabled=bool(model_summary_enabled); self._summary_timeout=5.0; self._handoff_seed=None
@@ -390,7 +433,7 @@ class Agent:
             self._generation+=1; self._internal_handoff_transition=None; self._health_fired=set(); self._compacted_at=None; self._last_health_input=None; self._last_health_output=None
             self._revision+=1; self.session_id=session.get('id',session.get('session_id')); self.session_title=self._redact(session.get('title','')); self.handoff=self._redact(session.get('handoff',''))
             if self.model is not None: self.model.session_id=self.session_id
-            marks=list(self.context.get('_agent_input_windows',[])); self._window_task=None
+            marks=list(self.context.get('_agent_input_windows',[])); self._window_task=None; self._prohibitions=[]
             self.history=self._masked_history(session.get('history',[])); self.context={'window':None,'target':None,'last_action':None,**({'_agent_input_windows':marks} if marks else {})}
             self.tools.targets.clear(); self.tools.vision_targets.clear(); self.tools.region_targets.clear(); self.tools.close()
             self._turn_scope=None; self._resume_task=None
@@ -629,7 +672,7 @@ class Agent:
         self.cancel()
         self._secrets.clear()
         self._password_secrets.clear()
-        self._resume_task=None; self._window_task=None
+        self._resume_task=None; self._window_task=None; self._prohibitions=[]
         with self._state_lock:
             marks=list(self.context.get('_agent_input_windows',[]))
             self._revision+=1; self.history=[]; self.context={'window':None,'target':None,'last_action':None,**({'_agent_input_windows':marks} if marks else {})}; self.tools.targets.clear(); self.tools.vision_targets.clear(); self.tools.region_targets.clear(); self.tools.close()
@@ -805,6 +848,7 @@ class Agent:
             if requested is not None and answered and len(self._plain(text).strip())<=24:
                 # Replay through the normal path: the raw task lives only in memory, never in context or logs.
                 choice_task=getattr(self,'_window_task',None) or True
+                self._window_task=None  # replay at most once
             acted=self.context.get('_last_acted_window') if tracked else None
             if requested is not None or acted or (tracked and not self.context.get('_window_explicit')) or not self.context.get('window'):
                 row=requested or self._bootstrap_window(emit=not bool(acted))
@@ -859,6 +903,17 @@ class Agent:
                 self.context['_typed_this_turn']=False
                 self.history.append({'role':'user','content':text})
             if self.execution_state=='starting': self._transition_execution('active')
+            # Prohibitions persist for the conversation until reset or an explicit lift.
+            from .tools import field_matches as _matches
+            from cueglide.core import Target as _Target
+            with self._state_lock:
+                kept=list(getattr(self,'_prohibitions',[]))
+                lifted=self._lifted_queries(text)
+                if lifted: kept=[q for q in kept if not any(_matches(l,[_Target('p',q,'Button',(0,0,1,1))]) or _matches(q,[_Target('p',l,'Button',(0,0,1,1))]) for l in lifted)]
+                for query in self._prohibited_queries(text):
+                    if query not in kept: kept.append(query)
+                self._prohibitions=kept
+            prohibited=list(kept)
             if self._prohibition_only(text):
                 self.emit('claim_guard',{'turn':turn,'reason':'user_prohibition','retry':False})
                 answer='요청하신 대로 아무것도 누르거나 입력하지 않았습니다. 다른 작업이 필요하면 알려 주세요.' if self.lang=='ko' else 'As requested, nothing was clicked or typed. Tell me if you need anything else.'
@@ -867,6 +922,11 @@ class Agent:
                 answer=window_question; return answer
             if choice_task is True:
                 answer='선택한 창에서 진행하겠습니다. 원래 요청을 확인할 수 없으니 진행할 작업을 다시 말씀해 주세요.' if self.lang=='ko' else 'I will use the selected window. I no longer have the original request, so please repeat it.'
+                return answer
+            if isinstance(choice_task,str) and self._redact(choice_task)!=choice_task:
+                # Never replay a masked value into the page: bind the window, ask for the value again.
+                self.emit('claim_guard',{'turn':turn,'reason':'replay_redacted_value','retry':False})
+                answer='선택한 창에서 진행하겠습니다. 원래 요청에 가려진 값이 있어 그대로 다시 실행하지 않았습니다. 그 값을 포함해 요청을 다시 입력해 주세요.' if self.lang=='ko' else 'I will use the selected window. The original request contained a masked value, so I did not replay it. Please enter the request with that value again.'
                 return answer
             if choice_task:
                 # The answer picked one of the offered windows: continue the original request there,
@@ -913,7 +973,6 @@ class Agent:
                 return None
             window_recovery=None; window_retried=False; pending_window_call=None; windows_verified_empty=False
             ordered=self._ordered_click_queries(text); ordered_index=0; ordered_ids=set()
-            prohibited=self._prohibited_queries(text)
             def field_matches_any(queries,target):
                 from .tools import field_matches
                 return any(field_matches(query,[target]) for query in queries)
@@ -1075,7 +1134,7 @@ class Agent:
                             if requested: binding_error={'ok':False,'key':'server.error.find_first','say':'요청한 '+requested+' 대상은 직전 대상과 다릅니다. 요청한 입력칸이나 버튼을 먼저 확인하겠습니다.','next_action':{'tool':'find','args':{'query':requested}},'reason_code':'different_named_control'}
                             elif not args.get('window'): args=dict(args,target_id=bound)
                             if prohibited and field_matches_any(prohibited,self.tools.targets[bound]):
-                                binding_error={'ok':False,'say':'사용자가 이 대상을 조작하지 말라고 요청했으므로 실행하지 않았습니다.','reason_code':'user_prohibited'}
+                                binding_error={'ok':False,'say':'사용자가 이 대상을 조작하지 말라고 요청했으므로 실행하지 않았습니다. 허용하려면 "이제 '+self.tools.targets[bound].label+' 눌러도 돼"라고 말씀해 주세요.','reason_code':'user_prohibited'}
                     if name=='type_text':
                         if self.tools.is_secret(args,self._context_snapshot()) and len(args.get('text',''))>=4:
                             self._secrets.add(args['text'])

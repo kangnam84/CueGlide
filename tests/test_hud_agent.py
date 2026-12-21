@@ -1915,8 +1915,10 @@ def test_choice_replay_uses_in_memory_task_and_never_stores_it():
     assert agent._window_task==task
     assert '4111' not in json.dumps(agent.context,ensure_ascii=False)+json.dumps(agent.session_snapshot(),ensure_ascii=False)
     model=Script({'content':'요약입니다'}); agent.model=model
-    agent.chat('2번')
-    assert agent.context['window']['hwnd']==2 and agent._active_task==agent._redact(task)
+    reply=agent.chat('2번')
+    # A task with a masked span is never replayed: the window is bound and the value requested again.
+    assert agent.context['window']['hwnd']==2 and not model.messages and '다시 입력' in reply
+    assert any(k=='claim_guard' and d.get('reason')=='replay_redacted_value' for k,d in events)
     assert '4111 1111 1111 1111' not in json.dumps([d for _,d in events],ensure_ascii=False)
 
 
@@ -1929,3 +1931,65 @@ def test_choice_without_task_asks_to_repeat():
     model=Script(); agent.model=model
     reply=agent.chat('이전 창')
     assert '다시 말씀' in reply and not model.messages and agent.context['window']['hwnd']==1
+
+
+# --- BLUE round 3: RED review of 22b7865 ---------------------------------------
+
+def test_english_idioms_and_problem_reports_are_not_prohibitions():
+    for text in ("Don't forget to click Save","Do not hesitate to press Save","Never mind the name field just click Save",
+                 "don't worry, just tap Save",'저장 버튼이 안 돼','로그인이 안 돼요','저장이 안됨'):
+        assert not Agent._prohibition_only(text),text
+    for text in ("don't click Save",'Do not press the delete button','never tap submit','저장 버튼 클릭하면 안 돼','저장 눌러서는 안 됨'):
+        assert Agent._prohibition_only(text),text
+
+
+def test_ji_ma_needs_a_verb_ending():
+    for text in ('페이지 마지막에 있는 저장 버튼 눌러','이미지 마스크 버튼 눌러','메시지 말풍선 눌러','노노그램 버튼 눌러','without saving the page click 확인'):
+        assert not Agent._negated(text),text
+    for text in ('저장 누르지 마','저장 누르지마요','저장 누르지 말고 취소 눌러','저장 누르지 않아도 돼','노노','저장 ㄴㄴ','without clicking save'):
+        assert Agent._negated(text),text
+    agent,_,_,_,calls,_=_two_window_agent(Script(*[{'content':'알겠습니다'}]*4))
+    agent.chat('페이지 마지막에 있는 저장 버튼 눌러')
+    assert ('click','save') in calls
+
+
+def test_prohibited_queries_round3_forms():
+    cases={'저장 버튼 클릭 금지, 이름 칸에 홍길동 써줘':'저장','저장 금지':'저장','저장 버튼 건들지 말고':'저장','저장 버튼은 손대지 말고':'저장','저장 버튼 손 대지 마':'저장',
+           '저장 버튼 눌러선 안 되고 이름 써줘':'저장','저장 버튼 눌러서는 안 돼':'저장','저장 버튼만은 누르지 말고':'저장','저장만은 클릭하지 마':'저장','저장을 누르지 마':'저장'}
+    for text,name in cases.items():
+        found=Agent._prohibited_queries(text)
+        assert found==[name],(text,found)
+
+
+def test_prohibition_persists_across_turns_until_lifted():
+    def script(): return Script({'tool_calls':[call('find',query='저장'),call('click',target_id='save')]},{'content':'완료'})
+    agent,_,_,_,calls,_=_two_window_agent(script())
+    agent.chat('저장 버튼 절대 누르지 마')
+    assert not [c for c in calls if c[0]=='click']
+    agent.model=script(); agent.chat('저장 버튼 눌러')
+    assert ('click','save') not in calls  # still forbidden next turn
+    agent.model=script(); agent.chat('이제 저장 눌러도 돼')
+    assert ('click','save') in calls
+    calls.clear()
+    agent.model=script(); agent.chat("don't click 저장")
+    agent.model=script(); agent.chat('you can press 저장 now')
+    assert ('click','save') in calls
+    agent.model=script(); agent.chat('저장 클릭 금지')
+    assert agent._prohibitions==['저장']
+    agent.reset()
+    assert agent._prohibitions==[]  # reset ends the conversation's prohibitions
+    agent.model=script(); agent.chat('저장 클릭 금지'); agent.load_session({'id':'s2','history':[]})
+    assert agent._prohibitions==[]
+
+
+def test_window_task_replays_only_once():
+    agent,_,foreground,_,_,_=_two_window_agent(Script({'tool_calls':[call('find',query='이름'),call('click',target_id='name')]},{'content':'클릭했습니다'}))
+    agent.chat('이름 칸 눌러'); foreground[0]=2
+    agent.model=Script({'content':'요약'})
+    agent.chat('페이지 내용 요약해줘')
+    first=Script({'content':'요약입니다'}); agent.model=first
+    agent.chat('1번')
+    assert first.messages and agent._active_task=='페이지 내용 요약해줘' and agent._window_task is None
+    second=Script({'content':'요약입니다'}); agent.model=second
+    reply=agent.chat('1번')
+    assert not second.messages and '다시 말씀' in reply

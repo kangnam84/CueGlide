@@ -1047,3 +1047,61 @@ def test_4c57e29_negated_window_answer_does_not_bind_rejected_window(answer,reje
     agent.model=_ReviewScript({'content':'요약'})
     agent.chat(answer)
     assert (agent.context.get('window') or {}).get('hwnd')!=rejected,answer
+
+
+# --- RED third pass on 22b7865 (2026-12-21). Each test FAILS on 22b7865.
+
+def _save_click_script():
+    return _ReviewScript({'tool_calls':[call('find',query='저장'),call('click',target_id='save')]},{'content':'완료'})
+
+
+@_pytest.mark.parametrize('text',["Don't forget to click the Save button",'Do not hesitate to press Save',
+                                  'Never mind the name field just click Save'])
+def test_22b7865_positive_english_request_is_not_refused(text):
+    """agent.py Agent._prohibition_only: the English branch fullmatches any
+    "don't/do not/never …" sentence without a comma, and _POSITIVE_ACTION has
+    no English verbs (only and/then/but/instead). An explicit request to click
+    is answered "As requested, nothing was clicked" before the model runs.
+    """
+    script=_save_click_script()
+    agent,desktop,_=_review_agent(_SAVE_FORM,_save_targets(),script)
+    agent.chat(text)
+    assert script.messages and ('click','save') in desktop.calls,(text,desktop.calls)
+
+
+@_pytest.mark.parametrize('text',['저장 버튼이 안 돼','로그인이 안 돼요'])
+def test_22b7865_problem_report_is_not_a_prohibition(text):
+    """agent.py Agent._prohibition_only: the new "안 돼/됨…$" ending treats a
+    problem report ("the Save button doesn't work") as a prohibition and
+    replies "요청하신 대로 아무것도 누르거나 입력하지 않았습니다" without asking
+    the model, which is false and unhelpful.
+    """
+    script=_ReviewScript({'content':'어떤 문제가 있는지 확인해 보겠습니다.'})
+    agent,_,_=_review_agent(_SAVE_FORM,_save_targets(),script)
+    reply=agent.chat(text)
+    assert script.messages and '아무것도' not in reply,(text,reply)
+
+
+def test_22b7865_ji_ma_across_words_is_not_negation():
+    """agent.py Agent._NEGATION "[가-힣]\\s*(?:지|진)\\s*(?:마|말|않)" now allows a
+    space before 지, so "페이지 마지막" ("end of the page") reads as "…지 마".
+    The same ack-only reply that yields a click for an unnegated request
+    yields none here (deterministic recovery/continuation disabled).
+    """
+    agent,desktop,_=_review_agent(_SAVE_FORM,_save_targets(),_ReviewScript({'content':'알겠습니다.'}))
+    agent.chat('페이지 마지막에 있는 저장 버튼 눌러')
+    assert ('click','save') in desktop.calls,desktop.calls
+
+
+@_pytest.mark.parametrize('text',['저장 버튼 클릭 금지, 이름 칸에 홍길동 써줘','저장 버튼 건들지 말고 이름 칸에 홍길동 써줘',
+                                  '저장 버튼은 손대지 말고 이름 칸에 홍길동 써줘','저장 버튼 눌러선 안 되고 이름 칸에 홍길동 써줘',
+                                  '저장 버튼만은 누르지 말고 이름 칸에 홍길동 써줘'])
+def test_22b7865_forbidden_target_refused_in_mixed_request(text):
+    """agent.py Agent._prohibited_queries still misses common forms, so the
+    user_prohibited guard lets the model click 저장: "클릭 금지" (no 금지
+    pattern), "건들지" (only 건드리), "손대지", "눌러선 안" (only 면/으면 안),
+    and the particle "만은" (captures "버튼만").
+    """
+    agent,desktop,_=_review_agent(_SAVE_FORM,_save_targets(),_save_click_script())
+    agent.chat(text)
+    assert ('click','save') not in desktop.calls,(text,desktop.calls)
