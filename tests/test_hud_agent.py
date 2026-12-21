@@ -1840,3 +1840,92 @@ def test_capture_binding_is_cleared_after_chat():
     agent,_,_,_,_,_=_two_window_agent(Script({'content':'안녕하세요'}))
     agent.chat('안녕')
     assert agent.tools._capture_bound_hwnd is None
+
+
+# --- BLUE round 2: RED review of 4c57e29 ---------------------------------------
+
+def test_negation_written_forms_and_invisible_separators():
+    for text in ('저장 버튼 클릭하면 안 됨','저장 버튼 클릭하면 안됨','저장 버튼 클릭하지\u200b마','저장 버튼 클릭하지\u2060\ufe0f마','저장 노노','저장 버튼 ㄴㄴ','저장 클릭 X','저장 버튼 누르진 마'):
+        assert Agent._negated(text) and Agent._prohibition_only(text),text
+        assert Agent._named_action_query(text) is None,text
+        agent,_,_,_,calls,_=_two_window_agent(Script({'tool_calls':[call('find',query='저장'),call('click',target_id='save')]},{'content':'알겠습니다'}))
+        agent.chat(text)
+        assert not [c for c in calls if c[0]=='click'],(text,calls)
+    assert not Agent._negated('저장 버튼 눌러줘') and not Agent._negated('Xbox 창 열어')
+
+
+def test_prohibited_queries_capture_real_names():
+    cases={'저장 버튼은 절대 누르지 말고 이름 칸에 홍길동 써줘':'저장','저장 버튼 결코 클릭하지 마':'저장','저장 버튼 절대로 클릭 하지 말고 이름 입력해':'저장',
+           '저장 버튼 누르진 말고 이름 써줘':'저장','저장 클릭하진 마':'저장','저장 클릭 X':'저장','저장 노노':'저장',
+           "don't hit Save":'Save','never tap submit':'submit','do not push Delete':'Delete','avoid choosing Premium':'Premium','don\u2019t open settings':'settings'}
+    for text,name in cases.items():
+        found=Agent._prohibited_queries(text)
+        assert name in found and not {'절대','절대로','결코','하지','누르진'}&set(found),(text,found)
+
+
+def test_mixed_request_with_adverb_refuses_forbidden_target():
+    for text in ('저장 버튼은 절대 누르지 말고 취소 버튼 눌러',"don't hit the 저장 button, click 취소"):
+        agent,_,_,_,calls,_=_two_window_agent(Script(
+            {'tool_calls':[call('find',query='저장'),call('click',target_id='save')]},
+            {'tool_calls':[call('find',query='취소'),call('click',target_id='cancel')]},{'content':'취소를 클릭했습니다'}))
+        agent.chat(text)
+        clicks=[c for c in calls if c[0]=='click']
+        assert ('click','save') not in clicks and ('click','cancel') in clicks,(text,clicks)
+
+
+def test_window_choice_excludes_rejected_windows():
+    both={'previous':{'hwnd':1},'foreground':{'hwnd':2}}
+    for answer,expected in (('아니, 이전 창 말고',2),('이전 창은 아니야',2),('not the previous window',2),('지금 창 말고',1),('not the current window',1),
+                            ('현재 창 말고 이전 창',1),('첫 번째 말고 두 번째',2),('1번',1),('이전 창 빼고',2),('not this window, the previous window',1)):
+        assert (Agent._window_choice(answer,both) or {}).get('hwnd')==expected,answer
+    for answer in ('이전 창 말고 이전 창','아니요','이전 창 말고 지금 창 말고'):
+        assert Agent._window_choice(answer,both) is None,answer
+    # The only offer was rejected: nothing remains, so nothing is bound.
+    assert Agent._window_choice('이전 창 말고',{'previous':{'hwnd':1}}) is None
+
+
+def test_rejected_window_answer_then_repeat_question_is_bounded():
+    agent,_,foreground,_,_,_=_two_window_agent(Script({'tool_calls':[call('find',query='이름'),call('click',target_id='name')]},{'content':'클릭했습니다'}))
+    agent.chat('이름 칸 눌러'); foreground[0]=2
+    agent.model=Script({'content':'요약'})
+    question=agent.chat('페이지 내용 요약해줘')
+    agent.model=Script({'content':'요약'})
+    agent.chat('이전 창 말고')
+    assert agent.context['window']['hwnd']==2
+
+
+def test_stale_window_choices_cleared_by_non_answer():
+    agent,_,foreground,_,_,_=_two_window_agent(Script({'tool_calls':[call('find',query='이름'),call('click',target_id='name')]},{'content':'클릭했습니다'}))
+    agent.chat('이름 칸 눌러'); foreground[0]=2
+    agent.model=Script({'content':'요약'})
+    agent.chat('페이지 내용 요약해줘')
+    assert agent.context.get('_window_choices')
+    agent.model=Script({'content':'좋아요'})
+    agent.chat('External user browser')  # answers by title: a new request, not an offered label
+    assert '_window_choices' not in agent.context and agent._window_task is None
+    assert Agent._window_choice('이 창',agent.context.get('_window_choices')) is None
+
+
+def test_choice_replay_uses_in_memory_task_and_never_stores_it():
+    agent,_,foreground,_,_,events=_two_window_agent(Script({'tool_calls':[call('find',query='이름'),call('click',target_id='name')]},{'content':'클릭했습니다'}))
+    agent.chat('이름 칸 눌러'); foreground[0]=2
+    agent.model=Script({'content':'요약'})
+    task='카드 4111 1111 1111 1111 페이지 요약해줘'
+    agent.chat(task)
+    assert agent._window_task==task
+    assert '4111' not in json.dumps(agent.context,ensure_ascii=False)+json.dumps(agent.session_snapshot(),ensure_ascii=False)
+    model=Script({'content':'요약입니다'}); agent.model=model
+    agent.chat('2번')
+    assert agent.context['window']['hwnd']==2 and agent._active_task==agent._redact(task)
+    assert '4111 1111 1111 1111' not in json.dumps([d for _,d in events],ensure_ascii=False)
+
+
+def test_choice_without_task_asks_to_repeat():
+    agent,_,foreground,_,_,_=_two_window_agent(Script({'tool_calls':[call('find',query='이름'),call('click',target_id='name')]},{'content':'클릭했습니다'}))
+    agent.chat('이름 칸 눌러'); foreground[0]=2
+    agent.model=Script({'content':'요약'})
+    agent.chat('페이지 내용 요약해줘')
+    agent._window_task=None
+    model=Script(); agent.model=model
+    reply=agent.chat('이전 창')
+    assert '다시 말씀' in reply and not model.messages and agent.context['window']['hwnd']==1

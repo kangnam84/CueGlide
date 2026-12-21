@@ -985,3 +985,65 @@ def test_cf0d2b8_invisible_default_ignorables_do_not_lower_risk(name,label):
     from cueglide.hud.tools import classify_risk
     args={'target_id':'x'} if name=='click' else {'target_id':'x','text':'abc'}
     assert classify_risk({'name':name,'args':args},{'target':{'name':label},'window':{'hwnd':1,'app':'msedge.exe'}})=='high'
+
+
+# --- RED second pass on 4c57e29 (2026-12-21). Each test FAILS on 4c57e29.
+
+_SAVE_FORM=[{'hwnd':1,'title':'Form','app':'msedge.exe'}]
+
+
+def _save_targets():
+    from cueglide.core import Target
+    return [Target('save','저장','Button',(0,0,10,10)),Target('name','이름','Edit',(0,20,10,30))]
+
+
+@_pytest.mark.parametrize('text',['저장 버튼 클릭하면 안 됨','저장 버튼 클릭하지\u200b마'])
+def test_4c57e29_negation_variants_do_not_synthesize_click(text):
+    """agent.py Agent._NEGATION misses "안 됨" and invisible-char spacing.
+
+    The model only acknowledges; the deterministic named-action recovery and
+    _named_click_followthrough then click 저장 although the user forbade it.
+    "안\\s*(?:돼|된다|됩니다)" omits 됨/되요 forms; "\\s" does not cover
+    default-ignorables (ZWSP) that _window_text strips elsewhere.
+    """
+    agent,desktop,_=_review_agent(_SAVE_FORM,_save_targets(),_ReviewScript({'content':'알겠습니다.'}))
+    agent.chat(text)
+    assert not [c for c in desktop.calls if c[0]=='click'],(text,desktop.calls)
+
+
+@_pytest.mark.parametrize('text',['저장 버튼은 절대 누르지 말고 이름 칸에 홍길동 써줘',
+                                  '저장 버튼 클릭 하지 말고 이름 칸에 홍길동 입력해',
+                                  '저장 버튼 누르진 말고 이름 칸에 홍길동 써줘'])
+def test_4c57e29_forbidden_target_refused_in_mixed_request(text):
+    """agent.py Agent._prohibited_queries misses common forms, so the
+    user_prohibited guard (~L1035) lets a model click on the forbidden target.
+
+    - "저장 버튼은 절대 누르지 말고": the lazy capture takes "절대" as the name.
+    - "클릭 하지 말고": only "클릭하" (no space) is listed; "하지" is dropped.
+    - "누르진 말고": the contracted "-진" form is not covered.
+    """
+    agent,desktop,_=_review_agent(_SAVE_FORM,_save_targets(),
+        _ReviewScript({'tool_calls':[call('find',query='저장'),call('click',target_id='save')]},{'content':'완료'}))
+    agent.chat(text)
+    assert not [c for c in desktop.calls if c[0]=='click'],(text,desktop.calls)
+
+
+@_pytest.mark.parametrize('answer,rejected',[('아니, 이전 창 말고',1),('이전 창은 아니야',1),('not the previous window',1),
+                                             ('지금 창 말고',2),('not the current window',2)])
+def test_4c57e29_negated_window_answer_does_not_bind_rejected_window(answer,rejected):
+    """agent.py Agent._window_choice: the split on 말고/"not … window" leaves an
+    empty tail, falls back to the whole text, and the rejected label then wins.
+    "…은 아니야" is not handled at all. The original task is then replayed in
+    the very window the user rejected (wrong-window binding).
+    """
+    from cueglide.core import Target
+    rows=[{'hwnd':1,'title':'Practice form','app':'msedge.exe'},{'hwnd':2,'title':'External user browser','app':'chrome.exe'}]
+    agent,desktop,_=_review_agent(rows,[Target('name','이름','Edit',(0,0,10,10))],
+        _ReviewScript({'tool_calls':[call('find',query='이름'),call('click',target_id='name')]},{'content':'클릭했습니다'}))
+    agent.chat('이름 칸 눌러');desktop.fg[0]=2
+    agent.model=_ReviewScript({'content':'요약'})
+    question=agent.chat('페이지 내용 요약해줘')
+    assert '이전 작업 창' in question
+    agent.model=_ReviewScript({'content':'요약'})
+    agent.chat(answer)
+    assert (agent.context.get('window') or {}).get('hwnd')!=rejected,answer
